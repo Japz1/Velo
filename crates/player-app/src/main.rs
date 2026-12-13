@@ -243,7 +243,8 @@ impl PlayerApp {
             Ok(sess) => {
                 let info = self.info.read().unwrap().clone();
                 self.audio_shared.active.store(info.has_audio, Ordering::Release);
-                self.clock.set_audio_driven(info.has_audio);
+                self.clock.set_audio_driven(false);
+                win11::inhibit_sleep(!self.clock.paused());
                 self.recent.push(&path);
                 let name = path
                     .file_name()
@@ -623,7 +624,8 @@ impl PlayerApp {
     fn pump_video(&mut self) {
         let Some(sess) = &self.session else { return };
         let cur_serial = sess.serial.load(Ordering::Acquire);
-        while let Ok(msg) = sess.video_rx.try_recv() {
+        while self.pending_frames.len() < 4 {
+            let Ok(msg) = sess.video_rx.try_recv() else { break };
             match msg {
                 VideoMsg::Frame(f) => {
                     if f.serial >= cur_serial {

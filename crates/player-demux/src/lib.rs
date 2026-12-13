@@ -28,11 +28,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-/// Bounded packet queue sizes: keeps memory under ~80 MB even on 4K files.
-const VIDEO_PKT_CAP: usize = 64;
-const AUDIO_PKT_CAP: usize = 96;
-/// Decoded video frame queue capacity (each 1080p frame ~3 MB; 6 frames ~18 MB).
-pub const VIDEO_FRAME_CAP: usize = 6;
+/// Bounded packet queue sizes: keeps memory bounded while avoiding stream starvation.
+const VIDEO_PKT_CAP: usize = 256;
+const AUDIO_PKT_CAP: usize = 512;
+/// Decoded video frame queue capacity (each 1080p frame ~3 MB; 8 frames ~24 MB).
+pub const VIDEO_FRAME_CAP: usize = 8;
 
 #[derive(Debug)]
 pub enum DemuxCmd {
@@ -382,10 +382,26 @@ fn demux_loop(
     quit: Arc<AtomicBool>,
 ) {
     let mut eof_sent_for: Option<u64> = None;
+    let mut v_overflow: std::collections::VecDeque<DecPacket> = Default::default();
+    let mut a_overflow: std::collections::VecDeque<DecPacket> = Default::default();
 
     while !quit.load(Ordering::Acquire) {
+        // Flush overflow packets into bounded channels without blocking the other stream.
+        while let Some(pkt) = v_overflow.pop_front() {
+            if let Err(crossbeam_channel::TrySendError::Full(p)) = v_pkt_tx.try_send(pkt) {
+                v_overflow.push_front(p);
+                break;
+            }
+        }
+        while let Some(pkt) = a_overflow.pop_front() {
+            if let Err(crossbeam_channel::TrySendError::Full(p)) = a_pkt_tx.try_send(pkt) {
+                a_overflow.push_front(p);
+                break;
+            }
+        }
+
         // Process pending commands without blocking unless we are at EOF.
-        let cmd = if eof_sent_for.is_some() {
+        let cmd = if eof_sent_for.is_some() && v_overflow.is_empty() && a_overflow.is_empty() {
             cmd_rx.recv().ok()
         } else {
             cmd_rx.try_recv().ok()
@@ -395,6 +411,8 @@ fn demux_loop(
             match cmd {
                 DemuxCmd::Quit => break,
                 DemuxCmd::Seek { target, serial: s } => {
+                    v_overflow.clear();
+                    a_overflow.clear();
                     let ts = (target * ffi::AV_TIME_BASE as f64) as i64;
                     if let Err(e) = fmt.seek(-1, ts, ffi::AVSEEK_FLAG_BACKWARD as i32) {
                         log::warn!("seek failed: {e}");
@@ -409,11 +427,11 @@ fn demux_loop(
                     continue;
                 }
                 DemuxCmd::StepForward { serial: s } => {
-                    // Nothing special needed on the demuxer side if not at EOF;
-                    // the render thread simply reads the next frame from video_rx.
                     let _ = s;
                 }
                 DemuxCmd::StepBackward { target_pts, serial: s } => {
+                    v_overflow.clear();
+                    a_overflow.clear();
                     let ts = (target_pts * ffi::AV_TIME_BASE as f64) as i64;
                     let _ = fmt.seek(-1, ts, ffi::AVSEEK_FLAG_BACKWARD as i32);
                     if v_idx.is_some() {
@@ -436,16 +454,29 @@ fn demux_loop(
             continue;
         }
 
+        // Backpressure: pause reading only when both active queues are healthy or one overflow is large.
+        let v_full = v_idx.is_some() && !v_overflow.is_empty();
+        let a_full = a_idx.is_some() && !a_overflow.is_empty();
+        let any_starving = (v_idx.is_some() && v_pkt_tx.is_empty() && v_overflow.is_empty())
+            || (a_idx.is_some() && a_pkt_tx.is_empty() && a_overflow.is_empty());
+        if (v_full && a_full) || v_overflow.len() >= 1024 || a_overflow.len() >= 1024 || ((v_full || a_full) && !any_starving) {
+            std::thread::sleep(std::time::Duration::from_millis(4));
+            continue;
+        }
+
         match fmt.read_packet() {
             Ok(Some(pkt)) => {
                 let si = pkt.stream_index as usize;
                 if Some(si) == v_idx {
-                    if !send_cancellable(&v_pkt_tx, DecPacket::Packet { pkt, serial: cur_serial }, &quit, &cmd_rx) {
-                        // A seek or quit arrived while blocked on a full queue; re-handle.
-                        // Note: `cmd_rx` was only peeked? No, use a loop checking serial.
+                    let msg = DecPacket::Packet { pkt, serial: cur_serial };
+                    if let Err(crossbeam_channel::TrySendError::Full(m)) = v_pkt_tx.try_send(msg) {
+                        v_overflow.push_back(m);
                     }
                 } else if Some(si) == a_idx {
-                    let _ = send_cancellable(&a_pkt_tx, DecPacket::Packet { pkt, serial: cur_serial }, &quit, &cmd_rx);
+                    let msg = DecPacket::Packet { pkt, serial: cur_serial };
+                    if let Err(crossbeam_channel::TrySendError::Full(m)) = a_pkt_tx.try_send(msg) {
+                        a_overflow.push_back(m);
+                    }
                 } else if let Some((codec, tb)) = sub_codecs.get(&si) {
                     if let Some(data) = unsafe {
                         if !pkt.data.is_null() && pkt.size > 0 {
@@ -468,10 +499,10 @@ fn demux_loop(
             }
             Ok(None) => {
                 if v_idx.is_some() {
-                    let _ = v_pkt_tx.send(DecPacket::Eof { serial: cur_serial });
+                    v_overflow.push_back(DecPacket::Eof { serial: cur_serial });
                 }
                 if a_idx.is_some() {
-                    let _ = a_pkt_tx.send(DecPacket::Eof { serial: cur_serial });
+                    a_overflow.push_back(DecPacket::Eof { serial: cur_serial });
                 }
                 eof_sent_for = Some(cur_serial);
             }
@@ -479,24 +510,6 @@ fn demux_loop(
                 log::warn!("demux read error: {e}");
                 break;
             }
-        }
-    }
-}
-
-fn send_cancellable<T>(
-    tx: &Sender<T>,
-    mut msg: T,
-    quit: &AtomicBool,
-    _cmd_rx: &Receiver<DemuxCmd>,
-) -> bool {
-    loop {
-        if quit.load(Ordering::Acquire) {
-            return false;
-        }
-        match tx.send_timeout(msg, std::time::Duration::from_millis(15)) {
-            Ok(()) => return true,
-            Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
-            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
         }
     }
 }
@@ -729,15 +742,21 @@ fn extract_video_frame(
         if ptr.is_null() || stride < row_bytes {
             return None;
         }
-        let mut data = vec![0u8; row_bytes * ph as usize];
+        let total = row_bytes * ph as usize;
+        let mut data = Vec::with_capacity(total);
         unsafe {
-            for y in 0..ph as usize {
-                std::ptr::copy_nonoverlapping(
-                    ptr.add(y * stride),
-                    data.as_mut_ptr().add(y * row_bytes),
-                    row_bytes,
-                );
+            if stride == row_bytes {
+                std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), total);
+            } else {
+                for y in 0..ph as usize {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(y * stride),
+                        data.as_mut_ptr().add(y * row_bytes),
+                        row_bytes,
+                    );
+                }
             }
+            data.set_len(total);
         }
         planes.push(Plane { data, stride: row_bytes, width: pw, height: ph });
     }

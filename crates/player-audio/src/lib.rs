@@ -282,7 +282,11 @@ impl Engine {
             clock.set_audio_driven(false);
             shared.eof_serial.store(s, Ordering::Release);
         } else if frames_out > 0 {
-            shared.underruns.fetch_add(1, Ordering::Relaxed);
+            let u = shared.underruns.fetch_add(1, Ordering::Relaxed) + 1;
+            if u > 12 {
+                // Temporarily free-run clock during a long audio stall so video doesn't freeze.
+                clock.set_audio_driven(false);
+            }
         }
     }
 }
