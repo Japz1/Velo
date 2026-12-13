@@ -64,6 +64,7 @@ pub fn apply_dwm(window: &Window, backdrop: &str, dark_mode: bool, rounded: bool
 
         // Apply embedded .exe resource icon (winresource assigns id 1) to titlebar & taskbar.
         if let Ok(hmod) = GetModuleHandleW(None) {
+            #[allow(clippy::manual_dangling_ptr)]
             if let Ok(hicon) = LoadImageW(
                 hmod,
                 PCWSTR(1 as *const u16),

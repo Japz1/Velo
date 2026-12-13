@@ -59,6 +59,7 @@ struct PlayerApp {
     audio: Option<AudioOutput>,
     subs: SharedSubs,
     info: SharedMediaInfo,
+    cached_info: MediaInfo,
     session: Option<MediaSession>,
     pending_frames: VecDeque<VideoFrame>,
     current_frame_pts: f64,
@@ -77,6 +78,7 @@ struct PlayerApp {
     last_click: Option<Instant>,
     cursor_hidden: bool,
     file_hovered: bool,
+    needs_redraw: bool,
     cursor_pos: winit::dpi::PhysicalPosition<f64>,
     window_title: String,
 }
@@ -106,6 +108,7 @@ impl PlayerApp {
             audio,
             subs: Arc::new(RwLock::new(SubtitleState::default())),
             info: Arc::new(RwLock::new(MediaInfo::default())),
+            cached_info: MediaInfo::default(),
             session: None,
             pending_frames: VecDeque::new(),
             current_frame_pts: 0.0,
@@ -124,6 +127,7 @@ impl PlayerApp {
             last_click: None,
             cursor_hidden: false,
             file_hovered: false,
+            needs_redraw: true,
             cursor_pos: winit::dpi::PhysicalPosition::new(0.0, 0.0),
             window_title: "rust-win11-player".into(),
         }
@@ -245,6 +249,7 @@ impl PlayerApp {
                 self.audio_shared.active.store(info.has_audio, Ordering::Release);
                 self.clock.set_audio_driven(false);
                 win11::inhibit_sleep(!self.clock.paused());
+                self.cached_info = info;
                 self.recent.push(&path);
                 let name = path
                     .file_name()
@@ -691,8 +696,11 @@ impl PlayerApp {
             }
         }
 
-        // Auto-advance playlist at end of file.
-        if self.video_eof && self.pending_frames.is_empty() {
+        // Auto-advance playlist at end of file (video or audio-only).
+        let audio_eof = !self.cached_info.has_video
+            && self.cached_info.has_audio
+            && self.audio_shared.eof_serial.load(Ordering::Acquire) == cur_serial;
+        if (self.video_eof && self.pending_frames.is_empty()) || audio_eof {
             if self.playlist.next().is_some() {
                 self.open_current();
             } else {
@@ -714,11 +722,11 @@ impl PlayerApp {
         }
 
         let raw_input = egui_winit.take_egui_input(&window);
-        let info = self.info.read().unwrap().clone();
+        let info = &self.cached_info;
         let subs = self.subs.read().unwrap();
         let snap = UiSnapshot {
             cfg: &self.cfg,
-            info: &info,
+            info,
             playlist: &self.playlist,
             recent: &self.recent,
             subs: &subs,
@@ -880,6 +888,7 @@ impl ApplicationHandler for PlayerApp {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        self.needs_redraw = true;
         let egui_consumed = self
             .egui_winit
             .as_mut()
@@ -986,18 +995,30 @@ impl ApplicationHandler for PlayerApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(new_cfg) = self.watcher.poll() {
             self.apply_config(new_cfg);
+            self.needs_redraw = true;
         }
-        if let Some(w) = &self.window {
-            w.request_redraw();
+        let playing = !self.clock.paused() && self.session.is_some();
+        if playing || self.needs_redraw {
+            self.needs_redraw = false;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
-        if !self.clock.paused() && self.session.is_some() {
+        if playing {
+            let wait_ms = self
+                .pending_frames
+                .front()
+                .map(|f| ((f.pts - self.clock.get()) * 1000.0).clamp(2.0, 16.0) as u64)
+                .unwrap_or(12);
             event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + std::time::Duration::from_millis(8),
+                Instant::now() + std::time::Duration::from_millis(wait_ms),
             ));
-        } else {
+        } else if self.ui.hud_visible(&self.cfg, self.cached_info.has_video) {
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + std::time::Duration::from_millis(100),
             ));
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }

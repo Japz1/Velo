@@ -67,6 +67,7 @@ impl Playlist {
         self.current()
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<&PathBuf> {
         if self.current + 1 < self.items.len() {
             self.current += 1;

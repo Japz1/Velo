@@ -45,7 +45,7 @@ pub fn parse_cube(src: &str) -> Result<Lut3d> {
             }
         }
     }
-    if size < 2 || size > 256 {
+    if !(2..=256).contains(&size) {
         bail!("invalid LUT_3D_SIZE {size}");
     }
     if data.len() != (size * size * size) as usize {
