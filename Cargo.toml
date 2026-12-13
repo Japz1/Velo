@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/player-core",
+    "crates/player-demux",
+    "crates/player-audio",
+    "crates/player-render",
+    "crates/player-sub",
+    "crates/player-ui",
+    "crates/player-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+player-core = { path = "crates/player-core" }
+player-demux = { path = "crates/player-demux" }
+player-audio = { path = "crates/player-audio" }
+player-render = { path = "crates/player-render" }
+player-sub = { path = "crates/player-sub" }
+player-ui = { path = "crates/player-ui" }
+
+rsmpeg = { version = "0.18", default-features = false, features = ["ffmpeg8"] }
+wgpu = { version = "25", default-features = false, features = ["dx12", "wgsl"] }
+winit = "0.30"
+egui = "0.32"
+egui-wgpu = { version = "0.32", default-features = false }
+egui-winit = { version = "0.32", default-features = false, features = ["clipboard", "links"] }
+cpal = "0.15"
+crossbeam-channel = "0.5"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+notify = "6"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+half = "2"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+rfd = "0.15"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

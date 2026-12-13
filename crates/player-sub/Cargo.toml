@@ -1,0 +1,6 @@
+[package]
+name = "player-sub"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

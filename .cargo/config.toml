@@ -1,0 +1,5 @@
+[env]
+FFMPEG_LIBS_DIR = { value = "../deps/ffmpeg/lib", relative = true }
+FFMPEG_INCLUDE_DIR = { value = "../deps/ffmpeg/include", relative = true }
+FFMPEG_LINK_MODE = "dynamic"
+LIBCLANG_PATH = { value = "../deps/llvm/bin", relative = true }

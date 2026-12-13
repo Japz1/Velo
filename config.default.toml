@@ -1,0 +1,100 @@
+# rust-win11-player configuration
+# Edit while the player runs: the player reloads this file on save (hot-reload).
+
+[general]
+volume = 1.0                 # 0.0 - 2.0
+hwdec = true                 # D3D11VA hardware decoding, falls back to software
+autoload_subtitles = true    # scan the video folder for .srt/.vtt/.ass
+skip_seconds = 85.0          # Skip Intro jump when no chapter metadata exists
+seek_small = 5.0             # Left/Right
+seek_large = 60.0            # Up/Down
+osd_timeout_ms = 2500        # HUD auto-hide delay
+resume_paused = false
+always_on_top = false
+
+[theme]
+accent = "#0078D4"
+background = "#000000"       # letterbox colour behind the video
+panel = "#1C1C20"
+foreground = "#FFFFFF"
+hud_opacity = 0.88           # 0.0 - 1.0
+backdrop = "mica"            # mica | acrylic | tabbed | none
+dark_mode = true
+rounded_corners = true
+corner_radius = 10.0
+
+[buttons]
+speed = true
+subtitles = true
+rotate = true
+flip = true
+ab_repeat = true
+skip = true
+settings = true
+volume = true
+playlist = true
+fullscreen = true
+
+[video]
+scaler = "lanczos"           # bilinear | lanczos | cas
+sharpness = 0.25             # 0.0 - 1.0 (AMD CAS strength)
+brightness = 0.0             # -1.0 - 1.0
+contrast = 1.0               # 0.0 - 2.0
+saturation = 1.0             # 0.0 - 2.0
+gamma = 1.0                  # 0.1 - 3.0
+lut = ""                     # path to a .cube 3D LUT, empty = disabled
+hdr = "auto"                 # auto | on | off  (HDR10 passthrough on HDR monitors)
+tonemap = "aces"             # aces | reinhard | clip
+hdr_peak_nits = 1000.0
+sdr_white_nits = 203.0
+
+[subtitle]
+font = ""                    # path to a .ttf/.otf, empty = built-in font
+size = 40.0
+color = "#FFFFFF"
+outline_color = "#000000"
+outline = 2.0
+shadow = 2.0
+position = 0.92              # vertical position, 0.0 top - 1.0 bottom
+offset_step_ms = 100
+
+# Key names: A-Z, 0-9, F1-F12, Space, Enter, Escape, Left, Right, Up, Down,
+# PageUp, PageDown, Home, End, Comma, Period, Minus, Equal, BracketLeft,
+# BracketRight, Backslash, Slash, Semicolon, Quote, Backquote, Tab, Delete,
+# MediaPlayPause, MediaNext, MediaPrev, MediaStop, VolumeUp, VolumeDown, Mute.
+# Modifiers: Ctrl+, Shift+, Alt+
+[keys]
+play_pause = ["Space", "K", "MediaPlayPause"]
+stop = ["MediaStop"]
+seek_forward = ["Right", "L"]
+seek_backward = ["Left", "J"]
+seek_forward_large = ["Up"]
+seek_backward_large = ["Down"]
+volume_up = ["Shift+Up", "Equal", "VolumeUp"]
+volume_down = ["Shift+Down", "Minus", "VolumeDown"]
+mute = ["M", "Mute"]
+speed_up = ["BracketRight"]
+speed_down = ["BracketLeft"]
+speed_reset = ["Backspace"]
+frame_step = ["Period"]
+frame_back = ["Comma"]
+ab_repeat = ["R"]
+skip_intro = ["S"]
+skip_outro = ["Shift+S"]
+next_chapter = ["PageUp"]
+prev_chapter = ["PageDown"]
+next_file = ["N", "MediaNext"]
+prev_file = ["P", "MediaPrev"]
+sub_delay_plus = ["X"]
+sub_delay_minus = ["Z"]
+sub_cycle = ["V"]
+rotate_cw = ["Ctrl+R"]
+rotate_ccw = ["Ctrl+Shift+R"]
+flip_h = ["H"]
+flip_v = ["Ctrl+H"]
+fullscreen = ["F", "Enter"]
+exit_fullscreen = ["Escape"]
+open_file = ["Ctrl+O"]
+settings = ["Tab"]
+info = ["I"]
+quit = ["Ctrl+Q"]

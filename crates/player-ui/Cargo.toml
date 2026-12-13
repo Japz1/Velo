@@ -1,0 +1,12 @@
+[package]
+name = "player-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+player-core.workspace = true
+player-sub.workspace = true
+egui.workspace = true
+notify.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true

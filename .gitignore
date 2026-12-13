@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.pdb
+*.log
+recent.txt
+.DS_Store
+Thumbs.db

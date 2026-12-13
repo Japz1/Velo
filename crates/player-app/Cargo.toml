@@ -1,0 +1,32 @@
+[package]
+name = "player-app"
+version.workspace = true
+edition.workspace = true
+description = "Windows 11 high-performance video player"
+
+[[bin]]
+name = "rust-win11-player"
+path = "src/main.rs"
+
+[dependencies]
+player-core.workspace = true
+player-demux.workspace = true
+player-audio.workspace = true
+player-render.workspace = true
+player-sub.workspace = true
+player-ui.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
