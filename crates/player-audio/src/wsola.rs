@@ -1,9 +1,9 @@
-//! WSOLA (Waveform Similarity Overlap-Add) time stretcher.
+//! Pengubah tempo WSOLA (Waveform Similarity Overlap-Add).
 //!
-//! Changes tempo without changing pitch. Works on interleaved f32 frames.
-//! Synthesis hop is fixed (half the window); the analysis hop scales with
-//! the playback speed. Each new segment is aligned to the natural
-//! continuation of the previous one via cross-correlation.
+//! Mengubah tempo tanpa mengubah nada. Bekerja pada frame f32 berselang.
+//! Hop sintesis tetap (setengah jendela); hop analisis diskalakan dengan
+//! kecepatan pemutaran. Setiap segmen baru diselaraskan ke kelanjutan alami
+//! segmen sebelumnya melalui korelasi silang.
 
 use std::collections::VecDeque;
 
@@ -14,18 +14,19 @@ pub struct Wsola {
     search: usize,
     window: Vec<f32>,
     overlap: Vec<f32>,
-    /// Pre-allocated scratch buffer for cross-correlation (zero alloc in WASAPI callback).
+    /// Buffer sementara pra-alokasi untuk korelasi silang (nol alokasi di callback WASAPI).
     refv: Vec<f32>,
-    /// Ideal analysis position (frames, relative to fifo front).
+    /// Posisi analisis ideal (frame, relatif terhadap depan fifo).
     ideal: f64,
-    /// Natural continuation of previous segment (frames, relative to fifo front).
+    /// Kelanjutan alami dari segmen sebelumnya (frame, relatif terhadap depan fifo).
     natural: Option<usize>,
     pub out: VecDeque<f32>,
 }
 
 impl Wsola {
+    /// Membuat instance `Wsola` baru untuk laju sampel `rate` dan jumlah kanal `ch`.
     pub fn new(rate: u32, ch: usize) -> Self {
-        // ~42 ms window, ~12 ms search radius.
+        // Jendela ~42 ms, radius pencarian ~12 ms.
         let n = ((rate as usize * 42 / 1000) / 2 * 2).max(256);
         let hs = n / 2;
         let search = (rate as usize * 12 / 1000).max(32);
@@ -46,6 +47,7 @@ impl Wsola {
         }
     }
 
+    /// Mengosongkan state internal WSOLA dan antrean keluarannya.
     pub fn reset(&mut self) {
         self.overlap.iter_mut().for_each(|v| *v = 0.0);
         self.ideal = 0.0;
@@ -53,18 +55,18 @@ impl Wsola {
         self.out.clear();
     }
 
-    /// Input position (frames from fifo front) that matches the end of the
-    /// produced output.
+    /// Posisi masukan (frame dari depan fifo) yang cocok dengan akhir keluaran yang dihasilkan.
     pub fn input_cursor(&self) -> f64 {
         self.natural.map(|n| n as f64).unwrap_or(self.ideal)
     }
 
+    /// Mengembalikan jumlah frame keluaran yang saat ini tersedia di `out`.
     pub fn out_frames(&self) -> usize {
         self.out.len() / self.ch
     }
 
-    /// Produce one synthesis hop if enough input is buffered.
-    /// Returns number of frames that may be dropped from the fifo front.
+    /// Menghasilkan satu hop sintesis jika masukan yang di-buffer mencukupi.
+    /// Mengembalikan jumlah frame yang boleh dibuang dari depan fifo.
     pub fn step(&mut self, fifo: &VecDeque<f32>, speed: f64) -> Option<usize> {
         let ch = self.ch;
         let frames = fifo.len() / ch;
@@ -85,7 +87,7 @@ impl Wsola {
                 let lo = ideal.saturating_sub(self.search);
                 let mut best = ideal;
                 let mut best_score = f32::MIN;
-                // Coarse search on a mono, 2x decimated signal.
+                // Pencarian kasar pada sinyal mono yang didesimasi 2x.
                 let mono = |pos: usize, i: usize| -> f32 {
                     let base = (pos + i) * ch;
                     let mut s = 0.0;
@@ -132,7 +134,7 @@ impl Wsola {
         self.natural = Some(nat);
         self.ideal += self.hs as f64 * speed;
 
-        // Keep enough history for the backward search window.
+        // Simpan riwayat yang cukup untuk jendela pencarian mundur.
         let keep_from = nat.min(self.ideal.floor() as usize).saturating_sub(self.search);
         if keep_from > 0 {
             self.natural = Some(nat - keep_from);

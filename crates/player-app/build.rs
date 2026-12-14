@@ -1,3 +1,4 @@
+/// Menanamkan ikon dan metadata aplikasi ke resource biner Windows saat kompilasi.
 fn main() {
     println!("cargo:rerun-if-changed=../../assets/icon.ico");
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {

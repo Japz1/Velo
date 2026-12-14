@@ -1,6 +1,6 @@
-//! GPU renderer: wgpu on DirectX 12, multi-pass WGSL pipeline with
-//! zero-copy D3D11 shared-handle import, lazy color-grading pass/VRAM
-//! allocation, and an SDR perceptual fast-path.
+//! Renderer GPU: wgpu di atas DirectX 12, pipeline WGSL multi-pass dengan
+//! impor shared-handle D3D11 zero-copy, alokasi pass/VRAM color-grading secara lazy,
+//! dan jalur cepat perseptual SDR.
 
 pub mod lut;
 
@@ -28,6 +28,7 @@ pub enum Scaler {
 }
 
 impl Scaler {
+    /// Mem-parsing nama scaler dari string konfigurasi.
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "bilinear" | "linear" => Scaler::Bilinear,
@@ -35,6 +36,7 @@ impl Scaler {
             _ => Scaler::Lanczos,
         }
     }
+    /// Mengembalikan nama string kanonik untuk scaler ini.
     pub fn name(self) -> &'static str {
         match self {
             Scaler::Bilinear => "bilinear",
@@ -52,6 +54,7 @@ pub enum ToneMap {
 }
 
 impl ToneMap {
+    /// Mem-parsing nama mode tone-mapping dari string konfigurasi.
     pub fn parse(s: &str) -> Self {
         match s.to_ascii_lowercase().as_str() {
             "reinhard" => ToneMap::Reinhard,
@@ -59,6 +62,7 @@ impl ToneMap {
             _ => ToneMap::Aces,
         }
     }
+    /// Mengembalikan nama string kanonik untuk mode tone-mapping ini.
     pub fn name(self) -> &'static str {
         match self {
             ToneMap::Clip => "clip",
@@ -83,6 +87,7 @@ pub struct PictureSettings {
 }
 
 impl Default for PictureSettings {
+    /// Membuat pengaturan gambar bawaan untuk pemutaran video.
     fn default() -> Self {
         Self {
             scaler: Scaler::Lanczos,
@@ -100,6 +105,7 @@ impl Default for PictureSettings {
 }
 
 impl PictureSettings {
+    /// Mengembalikan `true` jika parameter color grading berada pada nilai netral.
     pub fn grade_is_identity(&self) -> bool {
         self.brightness.abs() < 1e-4
             && (self.contrast - 1.0).abs() < 1e-4
@@ -151,15 +157,15 @@ struct OutParams {
     _pad: [f32; 2],
 }
 
-/// Lazily allocated color-grading target (`view_b` + bind groups).
-/// Omitted during normal playback, saving ~66 MB VRAM on 4K video.
+/// Target color-grading yang dialokasikan secara lazy (`view_b` + bind group).
+/// Dilewati saat pemutaran normal untuk menghemat ~66 MB VRAM pada video 4K.
 struct GradeTargets {
     grade_bg: wgpu::BindGroup,
     out_bg_b: wgpu::BindGroup,
     view_b: wgpu::TextureView,
 }
 
-/// One-shot guard so zero-copy import failures are reported once, not per frame.
+/// Penjaga satu kali agar kegagalan impor zero-copy hanya dilaporkan sekali, bukan tiap frame.
 static ZC_IMPORT_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct VideoTargets {
@@ -200,7 +206,7 @@ pub struct Renderer {
     pub supports_16bit: bool,
     pub settings: PictureSettings,
     yuv_pipeline: wgpu::RenderPipeline,
-    /// Lazily compiled on first color grade / 3D LUT activation (faster cold start).
+    /// Dikompilasi secara lazy saat aktivasi color grade / LUT 3D pertama untuk mempercepat startup.
     grade_pipeline: Option<wgpu::RenderPipeline>,
     out_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
@@ -221,6 +227,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
+    /// Menginisialisasi renderer wgpu berbasis DirectX 12, surface swapchain, dan pipeline shader awal.
     pub async fn new(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
@@ -300,7 +307,7 @@ impl Renderer {
             present_mode
         );
 
-        // Compile only the 2 active startup shaders; `color_grade` is compiled lazily on demand.
+        // Kompilasi hanya 2 shader startup yang aktif; `color_grade` dikompilasi secara lazy sesuai kebutuhan.
         let yuv_pipeline = build_pipeline(&device, "yuv_to_rgb", YUV_SRC, INTERMEDIATE);
         let out_pipeline = build_pipeline(&device, "upscale_cas", OUT_SRC, format);
 
@@ -359,10 +366,12 @@ impl Renderer {
         })
     }
 
+    /// Mengembalikan format tekstur swapchain yang sedang aktif.
     pub fn format(&self) -> wgpu::TextureFormat {
         self.config.format
     }
 
+    /// Mengaktifkan atau menonaktifkan output HDR pada swapchain jika didukung perangkat keras.
     pub fn set_hdr_output(&mut self, want_hdr: bool) -> bool {
         let next_hdr = want_hdr && self.supports_hdr_swapchain;
         if next_hdr == self.hdr_output {
@@ -386,6 +395,7 @@ impl Renderer {
         true
     }
 
+    /// Mengubah ukuran konfigurasi swapchain saat ukuran jendela berubah.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -395,19 +405,23 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
+    /// Mengonfigurasi ulang surface swapchain dengan pengaturan saat ini.
     pub fn reconfigure(&self) {
         self.surface.configure(&self.device, &self.config);
     }
 
+    /// Mengembalikan `true` jika sudah ada frame video yang diunggah ke GPU.
     pub fn has_video(&self) -> bool {
         self.targets.is_some()
     }
 
+    /// Menghapus target video dan cache impor zero-copy saat pemutaran dihentikan.
     pub fn clear_video(&mut self) {
         self.targets = None;
         self.zc_import = None;
     }
 
+    /// Memuat file LUT 3D `.cube` ke tekstur GPU atau menonaktifkan LUT jika `path` kosong.
     pub fn set_lut(&mut self, path: Option<&std::path::Path>) -> Result<()> {
         match path {
             None => self.lut_enabled = false,
@@ -428,10 +442,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// Mengembalikan `true` jika LUT 3D sedang aktif.
     pub fn lut_enabled(&self) -> bool {
         self.lut_enabled
     }
 
+    /// Menulis parameter color grading dan status LUT ke uniform buffer GPU.
     fn write_grade_params(&self) {
         let s = &self.settings;
         let p = GradeParams {
@@ -446,6 +462,7 @@ impl Renderer {
         self.queue.write_buffer(&self.grade_ub, 0, bytemuck::bytes_of(&p));
     }
 
+    /// Menentukan format tekstur wgpu yang sesuai untuk plane dan layout piksel tertentu.
     fn plane_format(&self, layout: PixelLayout, plane: usize) -> wgpu::TextureFormat {
         use wgpu::TextureFormat as F;
         match (layout, plane) {
@@ -456,6 +473,7 @@ impl Renderer {
         }
     }
 
+    /// Memastikan tekstur target video dan bind group tersedia sesuai dimensi dan layout frame.
     fn ensure_targets(&mut self, w: u32, h: u32, layout: PixelLayout) {
         if let Some(t) = &self.targets {
             if t.width == w && t.height == h && t.layout == layout {
@@ -553,6 +571,7 @@ impl Renderer {
         });
     }
 
+    /// Mengalokasikan target dan pipeline color grading secara lazy saat dibutuhkan.
     fn ensure_grade_targets(&mut self) {
         if self.grade_pipeline.is_none() {
             self.grade_pipeline =
@@ -625,6 +644,7 @@ impl Renderer {
         t.grade = Some(GradeTargets { grade_bg, out_bg_b, view_b });
     }
 
+    /// Mengimpor tekstur D3D11 shared-handle secara zero-copy ke wgpu tanpa menyalin ke CPU.
     fn import_zero_copy(&mut self, f: &VideoFrame, gp: &GpuSharedPlanes) -> bool {
         let need_new_gen = self
             .zc_import
@@ -741,7 +761,7 @@ impl Renderer {
             zc.slots[gp.slot] = Some(ZeroCopySlot { _tex_y: tex_y, _tex_uv: tex_uv, yuv_bg });
         }
 
-        // Enqueue GPU-side wait on D3D11's shared fence value (zero CPU blocking).
+        // Antrekan tunggu di sisi GPU pada nilai fence bersama D3D11 (tanpa memblokir CPU).
         let fence_clone = zc.fence.clone();
         let fence_val = gp.fence_value;
         unsafe {
@@ -755,6 +775,7 @@ impl Renderer {
         true
     }
 
+    /// Mengunggah frame video ke GPU melalui jalur zero-copy atau salinan buffer CPU.
     pub fn upload(&mut self, f: &VideoFrame) {
         self.ensure_targets(f.width, f.height, f.layout);
 
@@ -805,6 +826,7 @@ impl Renderer {
         self.dirty = true;
     }
 
+    /// Menulis matriks konversi warna YUV dan parameter transfer ke uniform buffer GPU.
     fn write_yuv_params(&self, srgb_fast: bool) {
         let c = self.frame_color;
         let layout = self.frame_layout;
@@ -846,6 +868,7 @@ impl Renderer {
         self.queue.write_buffer(&self.yuv_ub, 0, bytemuck::bytes_of(&p));
     }
 
+    /// Menghitung rasio aspek frame setelah memperhitungkan rotasi saat ini.
     pub fn rotated_aspect(&self) -> f32 {
         if self.settings.transform.is_portrait_swap() {
             1.0 / self.frame_aspect
@@ -854,6 +877,7 @@ impl Renderer {
         }
     }
 
+    /// Menghitung persegi panjang tampilan video agar pas di dalam area berukuran `area_w` x `area_h`.
     pub fn fit_rect(&self, area_w: f32, area_h: f32) -> (f32, f32, f32, f32) {
         let a = self.rotated_aspect().max(0.01);
         let (mut w, mut h) = (area_w, area_w / a);
@@ -866,6 +890,7 @@ impl Renderer {
         (((area_w - w) / 2.0).floor(), ((area_h - h) / 2.0).floor(), w, h)
     }
 
+    /// Menghitung matriks dan offset UV berdasarkan rotasi serta flip gambar.
     fn uv_transform(&self) -> ([f32; 4], [f32; 4]) {
         let t = self.settings.transform;
         let (fx, fy) = (if t.flip_h { -1.0 } else { 1.0 }, if t.flip_v { -1.0 } else { 1.0 });
@@ -879,6 +904,7 @@ impl Renderer {
         (m, [o[0], o[1], 0.0, 0.0])
     }
 
+    /// Merekam seluruh pass render video (YUV, color grade opsional, dan upscale/output) ke command encoder.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -896,7 +922,7 @@ impl Renderer {
             self.ensure_grade_targets();
         }
 
-        // Determine scaler & SDR fast-path (skips 2x sRGB<->Linear pow when SDR + bilinear + no grade).
+        // Tentukan scaler & jalur cepat SDR (melewati 2x pow sRGB<->Linear saat SDR + bilinear + tanpa grade).
         let (scaler_code, srgb_fast) = if let Some(t) = &self.targets {
             let s = &self.settings;
             let (src_w, src_h) = if s.transform.is_portrait_swap() {
@@ -1033,6 +1059,7 @@ impl Renderer {
     }
 }
 
+/// Membangun render pipeline WGSL dengan layout bind group dan format target yang ditentukan.
 fn build_pipeline(
     device: &wgpu::Device,
     label: &str,
@@ -1070,6 +1097,7 @@ fn build_pipeline(
     })
 }
 
+/// Mencari indeks adapter DXGI yang cocok dengan LUID perangkat Direct3D 12 aktif.
 fn find_dxgi_adapter_index(device: &wgpu::Device) -> Option<u32> {
     let luid: LUID = unsafe {
         device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
@@ -1093,6 +1121,7 @@ fn find_dxgi_adapter_index(device: &wgpu::Device) -> Option<u32> {
     }
 }
 
+/// Membuat tekstur 3D RGBA16F pada GPU dan mengunggah data LUT ke dalamnya.
 fn create_lut_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

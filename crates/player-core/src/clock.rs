@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-/// A/V master clock backed by a lock-free seqlock so readers never observe
-/// a torn `(base_pts, base_ns)` pair when the audio thread updates concurrently.
+/// Jam utama A/V berbasis seqlock bebas-kunci agar pembaca tidak melihat
+/// pasangan `(base_pts, base_ns)` yang terpotong saat thread audio memperbarui secara bersamaan.
 pub struct MasterClock {
     origin: Instant,
     seq: AtomicU64,
@@ -20,6 +20,7 @@ impl Default for MasterClock {
 }
 
 impl MasterClock {
+    /// Membuat `MasterClock` baru dengan status awal dijeda pada kecepatan 1.0x.
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
@@ -32,10 +33,12 @@ impl MasterClock {
         }
     }
 
+    /// Mengembalikan waktu elapsed sejak `origin` dalam nanodetik.
     fn now_ns(&self) -> u64 {
         self.origin.elapsed().as_nanos() as u64
     }
 
+    /// Membaca snapshot jangkar jam secara konsisten menggunakan seqlock.
     fn read_anchor(&self) -> (f64, u64, f64, bool) {
         loop {
             let s1 = self.seq.load(Ordering::Acquire);
@@ -55,12 +58,13 @@ impl MasterClock {
         }
     }
 
+    /// Menulis jangkar `(pts, ns)` baru secara atomik dengan perlindungan seqlock.
     fn write_anchor(&self, pts: f64, ns: u64) {
         let s = self.seq.fetch_add(1, Ordering::AcqRel);
-        // Should only have a single writer at a time, guard against rare overlap
-        // between UI seek and audio callback via spin wait on even seq if needed.
+        // Seharusnya hanya ada satu penulis sekaligus; jaga terhadap tumpang tindih langka
+        // antara seek UI dan callback audio melalui spin wait pada seq genap bila perlu.
         if s & 1 != 0 {
-            // Another writer was mid-flight; wait briefly then store atomically.
+            // Penulis lain sedang berjalan; tunggu sebentar lalu simpan secara atomik.
             while self.seq.load(Ordering::Acquire) & 1 != 0 {
                 std::hint::spin_loop();
             }
@@ -71,7 +75,7 @@ impl MasterClock {
         self.seq.fetch_add(1, Ordering::Release);
     }
 
-    /// Current media time in seconds.
+    /// Mengembalikan waktu media saat ini dalam detik.
     pub fn get(&self) -> f64 {
         let (base, ns, speed, paused) = self.read_anchor();
         if paused {
@@ -86,39 +90,45 @@ impl MasterClock {
         base + dt * speed
     }
 
-    /// Hard-set the clock (seek, frame step, start of playback).
+    /// Menyetel ulang jam secara langsung (seek, langkah frame, awal pemutaran).
     pub fn set(&self, pts: f64) {
         self.write_anchor(pts, self.now_ns());
     }
 
-    /// Called from the audio callback.
+    /// Memperbarui jam dari callback audio dan menandai mode digerakkan audio.
     pub fn update(&self, pts: f64) {
         self.audio_driven.store(true, Ordering::Relaxed);
         self.write_anchor(pts, self.now_ns());
     }
 
+    /// Mengatur apakah jam digerakkan oleh aliran audio.
     pub fn set_audio_driven(&self, v: bool) {
         self.audio_driven.store(v, Ordering::Relaxed);
     }
 
+    /// Mengembalikan `true` jika jam saat ini digerakkan oleh audio.
     pub fn is_audio_driven(&self) -> bool {
         self.audio_driven.load(Ordering::Relaxed)
     }
 
+    /// Mengembalikan pengali kecepatan pemutaran saat ini.
     pub fn speed(&self) -> f64 {
         f64::from_bits(self.speed.load(Ordering::Relaxed))
     }
 
+    /// Mengubah kecepatan pemutaran dalam rentang 0.25x hingga 4.0x.
     pub fn set_speed(&self, s: f64) {
         let now = self.get();
         self.speed.store(s.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
         self.set(now);
     }
 
+    /// Mengembalikan `true` jika pemutaran sedang dijeda.
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
     }
 
+    /// Mengatur status jeda pemutaran dan mengunci posisi waktu saat ini.
     pub fn set_paused(&self, p: bool) {
         let now = self.get();
         self.paused.store(p, Ordering::Release);

@@ -1,6 +1,6 @@
-//! Low-latency audio output (WASAPI through `cpal`), master clock driver,
-//! volume and pitch-preserving speed control (WSOLA), backed by a lock-free
-//! SPSC `AudioRing` with zero heap allocations on the real-time audio thread.
+//! Keluaran audio latensi rendah (WASAPI melalui `cpal`), penggerak jam utama,
+//! kontrol volume dan kecepatan yang menjaga nada (WSOLA), didukung `AudioRing`
+//! SPSC bebas-kunci tanpa alokasi heap pada thread audio real-time.
 
 pub mod wsola;
 
@@ -12,22 +12,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use wsola::Wsola;
 
-/// State shared between the audio callback and the rest of the player.
+/// Status bersama antara callback audio dan bagian pemutar lainnya.
 pub struct AudioShared {
     pub clock: Arc<MasterClock>,
     volume: AtomicU32,
     pub muted: AtomicBool,
-    /// Serial of the current playback segment (bumped on every seek).
+    /// Nomor seri segmen pemutaran saat ini (dinaikkan setiap kali seek).
     pub serial: AtomicU64,
-    /// Serial for which the audio stream has fully drained after EOF.
+    /// Nomor seri saat aliran audio telah habis sepenuhnya setelah EOF.
     pub eof_serial: AtomicU64,
-    /// True while a file with an audio stream is loaded.
+    /// Bernilai `true` selama file dengan aliran audio sedang dimuat.
     pub active: AtomicBool,
-    /// Consecutive underrun count since last successful write.
+    /// Jumlah underrun beruntun sejak penulisan terakhir yang berhasil.
     pub underruns: AtomicU64,
 }
 
 impl AudioShared {
+    /// Membuat `AudioShared` baru dengan volume awal 1.0 dan status tidak dibisukan.
     pub fn new(clock: Arc<MasterClock>) -> Arc<Self> {
         Arc::new(Self {
             clock,
@@ -39,15 +40,17 @@ impl AudioShared {
             underruns: AtomicU64::new(0),
         })
     }
+    /// Mengembalikan pengali volume audio saat ini.
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
     }
+    /// Mengatur pengali volume audio dalam rentang 0.0 hingga 2.0.
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
     }
 }
 
-/// Holds the cpal stream; dropping it stops audio.
+/// Menyimpan stream cpal; menjatuhkannya akan menghentikan audio.
 pub struct AudioOutput {
     _stream: cpal::Stream,
     pub rate: u32,
@@ -57,7 +60,7 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    /// Opens the default output device with a lock-free SPSC PCM ring (~0.75s capacity).
+    /// Membuka perangkat keluaran default dengan cincin PCM SPSC bebas-kunci (kapasitas ~0,75 detik).
     pub fn open(shared: Arc<AudioShared>) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
@@ -69,7 +72,7 @@ impl AudioOutput {
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate.0;
         let channels = config.channels;
-        // ~0.75s of interleaved f32 PCM rounded up to power-of-two (~512 KB at 48kHz stereo).
+        // ~0,75 detik PCM f32 berselang dibulatkan ke atas ke pangkat dua (~512 KB pada 48kHz stereo).
         let ring = Arc::new(AudioRing::new((rate as usize * channels as usize * 3) / 4));
 
         let mut engine = Engine::new(ring.clone(), shared, rate, channels as usize);
@@ -120,17 +123,18 @@ impl AudioOutput {
         Ok(Self { _stream: stream, rate, channels, device_name, ring })
     }
 
-    /// Ring buffer handed to the audio decoder thread.
+    /// Mengembalikan buffer cincin yang diserahkan ke thread dekoder audio.
     pub fn ring(&self) -> Arc<AudioRing> {
         self.ring.clone()
     }
 
-    /// Atomically discard queued PCM and advance to `new_serial`.
+    /// Membuang PCM yang mengantre secara atomik dan memajukan ke `new_serial`.
     pub fn reset(&self, new_serial: u64) {
         self.ring.reset(new_serial);
     }
 }
 
+/// Menghitung estimasi latensi keluaran audio dari cap waktu callback `cpal`.
 fn latency_of(info: &cpal::OutputCallbackInfo) -> f64 {
     let ts = info.timestamp();
     ts.playback
@@ -145,7 +149,7 @@ struct Engine {
     rate: u32,
     ch: usize,
     fifo: VecDeque<f32>,
-    /// PTS of the first frame in `fifo`.
+    /// PTS dari frame pertama di dalam `fifo`.
     fifo_pts: f64,
     serial: u64,
     wsola: Wsola,
@@ -153,6 +157,7 @@ struct Engine {
 }
 
 impl Engine {
+    /// Membuat mesin pemrosesan audio baru untuk callback real-time.
     fn new(ring: Arc<AudioRing>, shared: Arc<AudioShared>, rate: u32, ch: usize) -> Self {
         Self {
             ring,
@@ -167,6 +172,7 @@ impl Engine {
         }
     }
 
+    /// Menyetel ulang segmen pemutaran aktif dan mengosongkan buffer `fifo` serta WSOLA.
     fn reset_segment(&mut self, serial: u64, pts: f64) {
         self.serial = serial;
         self.fifo.clear();
@@ -174,7 +180,7 @@ impl Engine {
         self.wsola.reset();
     }
 
-    /// Pull decoded PCM samples from the SPSC ring until `fifo` holds `want` frames.
+    /// Menarik sampel PCM yang sudah didekode dari cincin SPSC hingga `fifo` menampung `want` frame.
     fn pull(&mut self, want: usize) {
         let expected = self.shared.serial.load(Ordering::Acquire);
         if self.serial != expected {
@@ -199,9 +205,10 @@ impl Engine {
         }
     }
 
+    /// Mengisi buffer keluaran perangkat audio dengan sampel PCM, menerapkan WSOLA dan volume.
     fn fill(&mut self, out: &mut [f32], latency: f64) {
-        // Borrow `self.shared` only for short reads so the mutable `self.pull` /
-        // `self.wsola` calls below do not conflict (no Arc clone on the RT thread).
+        // Pinjam `self.shared` hanya untuk pembacaan singkat agar pemanggilan mutabel
+        // `self.pull` dan `self.wsola` di bawah tidak bentrok (tanpa klon Arc di thread RT).
         if self.shared.clock.paused() || !self.shared.active.load(Ordering::Relaxed) {
             out.iter_mut().for_each(|s| *s = 0.0);
             return;

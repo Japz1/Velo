@@ -27,6 +27,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId};
 
+/// Menginisialisasi konfigurasi, daftar putar awal, dan menjalankan event loop aplikasi.
 fn main() -> Result<()> {
     let boot_time = Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -90,6 +91,7 @@ struct PlayerApp {
 }
 
 impl PlayerApp {
+    /// Membuat instance `PlayerApp` dengan state pemutaran, clock, dan UI awal.
     fn new(
         cfg: Config,
         watcher: ConfigWatcher,
@@ -143,6 +145,7 @@ impl PlayerApp {
         }
     }
 
+    /// Menerapkan konfigurasi baru ke renderer, audio, jendela DWM, dan font UI.
     fn apply_config(&mut self, new_cfg: Config) {
         self.cfg = new_cfg;
         self.keymap = KeyMap::from_config(&self.cfg);
@@ -180,6 +183,7 @@ impl PlayerApp {
         self.ui.toast("Config reloaded");
     }
 
+    /// Memuat font ikon Lucide dan font subtitel kustom ke konteks egui.
     fn load_custom_font(&self) {
         let mut fonts = egui::FontDefinitions::default();
         fonts.font_data.insert(
@@ -207,9 +211,12 @@ impl PlayerApp {
         self.egui_ctx.set_fonts(fonts);
     }
 
+    /// Mengaktifkan atau menonaktifkan mode layar penuh borderless beserta sudut jendela DWM.
     fn set_fullscreen_mode(&mut self, enter: bool) {
         let Some(w) = &self.window else { return };
         if enter {
+            // Batalkan maximize terlebih dahulu dan hapus sudut membulat DWM agar layar penuh
+            // borderless menutupi seluruh monitor tanpa celah sudut atau inset area kerja.
             self.was_maximized_before_fs = w.is_maximized();
             if self.was_maximized_before_fs {
                 w.set_maximized(false);
@@ -227,6 +234,7 @@ impl PlayerApp {
         self.needs_redraw = true;
     }
 
+    /// Membuka output audio satu kali jika belum pernah dicoba sebelumnya.
     fn ensure_audio(&mut self) {
         if self.audio_tried {
             return;
@@ -238,6 +246,7 @@ impl PlayerApp {
         }
     }
 
+    /// Membuka file media aktif dari daftar putar, memulai sesi demux, dan memuat subtitel otomatis.
     fn open_current(&mut self) {
         let Some(path) = self.playlist.current().cloned() else { return };
         self.ensure_audio();
@@ -314,6 +323,7 @@ impl PlayerApp {
         }
     }
 
+    /// Melakukan seek ke posisi waktu target dan menyinkronkan ulang clock serta antrean frame.
     fn seek_to(&mut self, target: f64) {
         let Some(sess) = &self.session else { return };
         let dur = self.cached_info.duration;
@@ -334,6 +344,7 @@ impl PlayerApp {
         self.current_frame_pts = target;
     }
 
+    /// Menjalankan aksi UI dari tombol, pintasan keyboard, atau menu ke state pemutar.
     fn handle_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
         self.ui.poke();
         match action {
@@ -670,6 +681,7 @@ impl PlayerApp {
         }
     }
 
+    /// Mengambil frame video dari sesi demux, menyinkronkan PTS dengan master clock, dan mengunggahnya ke GPU.
     fn pump_video(&mut self) {
         let Some(sess) = &self.session else { return };
         let cur_serial = sess.serial.load(Ordering::Acquire);
@@ -691,7 +703,7 @@ impl PlayerApp {
                 }
             }
         }
-        // Drop stale frames from earlier seeks.
+        // Buang frame lama dari hasil seek sebelumnya.
         while let Some(front) = self.pending_frames.front() {
             if front.serial < cur_serial {
                 if let Some(old) = self.pending_frames.pop_front() {
@@ -702,7 +714,7 @@ impl PlayerApp {
             }
         }
 
-        // First frame after opening/seeking, or a non-blocking single-frame step while paused.
+        // Frame pertama setelah membuka/seek, atau langkah satu frame non-blokir saat dijeda.
         let need_first = self.renderer.as_ref().map(|r| !r.has_video()).unwrap_or(false);
         if need_first || self.pending_step {
             if let Some(f) = self.pending_frames.pop_front() {
@@ -756,7 +768,7 @@ impl PlayerApp {
             pool.recycle(f);
         }
 
-        // Auto-advance playlist at end of file (video or audio-only).
+        // Lanjutkan daftar putar secara otomatis di akhir file (video atau audio saja).
         let audio_eof = !self.cached_info.has_video
             && self.cached_info.has_audio
             && self.audio_shared.eof_serial.load(Ordering::Acquire) == cur_serial;
@@ -774,6 +786,7 @@ impl PlayerApp {
         }
     }
 
+    /// Merender frame video dan overlay egui ke swapchain lalu menampilkannya ke layar.
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.clone() else { return };
         let Some(renderer) = self.renderer.as_mut() else { return };
@@ -831,7 +844,7 @@ impl PlayerApp {
             pixels_per_point: full_output.pixels_per_point,
         };
 
-        // Cursor auto-hide when fullscreen or playing with HUD hidden.
+        // Sembunyikan kursor otomatis saat layar penuh atau saat memutar dengan HUD tersembunyi.
         let hide_cursor = !self.ui.hud_visible(&self.cfg, info.has_video) && !self.clock.paused();
         if hide_cursor != self.cursor_hidden {
             window.set_cursor_visible(!hide_cursor);
@@ -887,6 +900,7 @@ impl PlayerApp {
 }
 
 impl ApplicationHandler for PlayerApp {
+    /// Membuat jendela utama, menginisialisasi renderer GPU serta egui, lalu membuka media awal.
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -965,7 +979,7 @@ impl ApplicationHandler for PlayerApp {
         if !self.playlist.is_empty() {
             self.open_current();
         }
-        // Render the initial frame while hidden so the window appears without a white flash.
+        // Render frame awal saat jendela masih tersembunyi agar jendela muncul tanpa kilatan putih.
         self.render_frame(event_loop);
         window.set_visible(true);
         log::info!(
@@ -974,8 +988,10 @@ impl ApplicationHandler for PlayerApp {
         );
     }
 
+    /// Menangani event jendela winit seperti resize, input keyboard/mouse, dan drag-and-drop file.
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         self.needs_redraw = true;
+        // Tangani resize tepi jendela sebelum egui agar seretan tepi luar menang atas seretan bilah judul.
         if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = &event {
             if let Some(w) = &self.window {
                 if !w.is_maximized() && w.fullscreen().is_none() {
@@ -1095,6 +1111,7 @@ impl ApplicationHandler for PlayerApp {
         }
     }
 
+    /// Memompa video, memantau hot-reload konfigurasi, dan menjadwalkan redraw frame berikutnya.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(new_cfg) = self.watcher.poll() {
             self.apply_config(new_cfg);
@@ -1129,6 +1146,7 @@ impl ApplicationHandler for PlayerApp {
     }
 }
 
+/// Memetakan arah resize jendela ke ikon kursor yang sesuai.
 fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
     match dir {
         ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
@@ -1138,6 +1156,7 @@ fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
     }
 }
 
+/// Menentukan arah resize berdasarkan posisi kursor di tepi jendela borderless.
 fn resize_direction(
     pos: winit::dpi::PhysicalPosition<f64>,
     size: winit::dpi::PhysicalSize<u32>,
@@ -1164,6 +1183,7 @@ fn resize_direction(
     })
 }
 
+/// Mengonversi tombol keyboard winit menjadi nama string yang cocok dengan konfigurasi keymap.
 fn winit_key_name(key: &Key) -> Option<String> {
     match key {
         Key::Character(c) => {

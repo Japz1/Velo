@@ -1,9 +1,9 @@
-//! Zero-CPU-copy D3D11VA -> DirectX 12 (`wgpu`) GPU interop.
+//! Interop GPU D3D11VA ke DirectX 12 (`wgpu`) tanpa salinan CPU.
 //!
-//! Splits a decoded `AV_PIX_FMT_D3D11` (`NV12` 8-bit or `P010` 10-bit) array slice
-//! on the GPU into a ring of shared NT-handle `(Y, UV)` textures synchronized by a
-//! shared `ID3D11Fence` / `ID3D12Fence`, avoiding `hwframe_transfer_data` and all
-//! PCIe GPU->CPU->GPU round-trips.
+//! Memisahkan slice array `AV_PIX_FMT_D3D11` (`NV12` 8-bit atau `P010` 10-bit) yang sudah didekode
+//! di GPU ke dalam ring tekstur `(Y, UV)` berbasis NT-handle yang disinkronkan oleh
+//! `ID3D11Fence` / `ID3D12Fence` bersama, menghindari `hwframe_transfer_data` dan seluruh
+//! bolak-balik PCIe GPU ke CPU ke GPU.
 
 use player_core::{GpuSharedPlanes, PixelLayout};
 use std::ffi::c_void;
@@ -54,8 +54,8 @@ float4 ps_main(VsOut i) : SV_Target {
 }
 ";
 
-/// Owns the NT handles for one generation of shared textures + shared fence so
-/// `CloseHandle` only runs once all in-flight frames and the decoder have dropped it.
+/// Memegang NT-handle untuk satu generasi tekstur bersama dan fence bersama agar
+/// `CloseHandle` hanya berjalan setelah semua frame aktif dan decoder melepasnya.
 struct HandleLease {
     handles: Vec<HANDLE>,
 }
@@ -64,6 +64,7 @@ unsafe impl Send for HandleLease {}
 unsafe impl Sync for HandleLease {}
 
 impl Drop for HandleLease {
+    /// Menutup seluruh NT-handle yang masih valid saat lease dilepas.
     fn drop(&mut self) {
         unsafe {
             for h in self.handles.drain(..) {
@@ -112,8 +113,13 @@ pub struct D3d11ZeroCopy {
 }
 
 impl D3d11ZeroCopy {
-    /// Extract zero-copy shared DX12 handles from an `AV_PIX_FMT_D3D11` frame.
-    /// Reinitializes internal resources automatically on resolution/format changes.
+    /// Mengekstrak handle DX12 bersama tanpa salinan CPU dari frame `AV_PIX_FMT_D3D11`.
+    /// Menginisialisasi ulang resource internal secara otomatis saat resolusi atau format berubah.
+    ///
+    /// # Safety
+    ///
+    /// Pemanggil harus memastikan `raw_tex_ptr` menunjuk ke `ID3D11Texture2D` yang valid
+    /// dan `subresource_idx` berada dalam batas array tekstur tersebut.
     pub unsafe fn process(
         state: &mut Option<Self>,
         raw_tex_ptr: *mut u8,
@@ -155,6 +161,7 @@ impl D3d11ZeroCopy {
         s.blit_frame(src_tex, subresource_idx)
     }
 
+    /// Membangun pipeline blit D3D11, shader, fence bersama, dan ring tekstur `(Y, UV)`.
     unsafe fn build(
         dev: &ID3D11Device,
         tex_w: u32,
@@ -164,7 +171,7 @@ impl D3d11ZeroCopy {
         src_fmt: DXGI_FORMAT,
         layout: PixelLayout,
     ) -> Option<Self> {
-        // Detailed one-shot diagnostics: the decoder retries every frame, so log only once.
+        // Diagnostik sekali jalan: decoder mencoba ulang tiap frame, jadi catat sekali saja.
         static DIAG: AtomicBool = AtomicBool::new(false);
         macro_rules! need {
             ($e:expr, $what:expr) => {
@@ -190,7 +197,7 @@ impl D3d11ZeroCopy {
             let _ = mt.SetMultithreadProtected(true);
         }
 
-        // 1. Single-slice NV12/P010 GPU texture with SHADER_RESOURCE bind flag.
+        // 1. Tekstur GPU NV12/P010 satu slice dengan flag SHADER_RESOURCE.
         let src_desc = D3D11_TEXTURE2D_DESC {
             Width: tex_w,
             Height: tex_h,
@@ -231,7 +238,7 @@ impl D3d11ZeroCopy {
         let srv_y = need!(make_srv(y_fmt), "CreateShaderResourceView (Y plane)");
         let srv_uv = need!(make_srv(uv_fmt), "CreateShaderResourceView (UV plane)");
 
-        // 2. Compile tiny HLSL blit shaders.
+        // 2. Kompilasi shader blit HLSL berukuran kecil.
         let compile = |entry: &[u8], target: &[u8]| -> Option<windows::Win32::Graphics::Direct3D::ID3DBlob> {
             let mut blob = None;
             D3DCompile(
@@ -296,7 +303,7 @@ impl D3d11ZeroCopy {
         );
         let cb = cb_opt?;
 
-        // 3. Shared fence + 4-slot ring of NT-shared Y & UV plane textures.
+        // 3. Fence bersama dan ring tekstur plane Y & UV berbagi NT-handle.
         let mut handles = Vec::with_capacity(RING_SIZE * 2 + 1);
         let mut fence_opt: Option<ID3D11Fence> = None;
         need!(
@@ -323,8 +330,8 @@ impl D3d11ZeroCopy {
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: 0,
-                // NT-handle sharing must be combined with the legacy SHARED bit;
-                // SHARED_NTHANDLE alone makes CreateTexture2D return E_INVALIDARG.
+                // Berbagi NT-handle harus digabung dengan bit SHARED lama;
+                // SHARED_NTHANDLE saja membuat CreateTexture2D mengembalikan E_INVALIDARG.
                 MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 | 2) as u32,
             };
             let mut tex_opt = None;
@@ -353,8 +360,8 @@ impl D3d11ZeroCopy {
                 "CreateRenderTargetView (shared plane)"
             );
             let dxgi_res: IDXGIResource1 = need!(tex.cast().ok(), "IDXGIResource1 cast");
-            // NT-handle shared resources require generic access rights (not the
-            // legacy DXGI_SHARED_RESOURCE_* bits used by keyed-mutex sharing).
+            // Resource berbagi NT-handle butuh hak akses generik (bukan bit
+            // DXGI_SHARED_RESOURCE_* lama yang dipakai keyed-mutex).
             let nt = need!(
                 dxgi_res.CreateSharedHandle(None, GENERIC_ALL_ACCESS, None).ok(),
                 "CreateSharedHandle (plane)"
@@ -420,6 +427,7 @@ impl D3d11ZeroCopy {
         })
     }
 
+    /// Menyalin slice tekstur sumber ke slot ring berikutnya dan memberi sinyal fence.
     unsafe fn blit_frame(
         &mut self,
         src_tex: &ID3D11Texture2D,
@@ -429,10 +437,10 @@ impl D3d11ZeroCopy {
             mt.Enter();
         }
         let result = (|| -> Option<(PixelLayout, GpuSharedPlanes)> {
-            // 1. Copy decoded array slice into our single-slice SRV texture (VRAM->VRAM).
+            // 1. Salin slice array hasil dekode ke tekstur SRV satu slice (VRAM ke VRAM).
             self.ctx.CopySubresourceRegion(&self.gpu_src, 0, 0, 0, 0, src_tex, subresource_idx, None);
 
-            // 2. Upload crop UV scale `(vis_w / tex_w, vis_h / tex_h)`.
+            // 2. Unggah skala UV crop `(vis_w / tex_w, vis_h / tex_h)`.
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped)).ok()?;
             let scale = [
@@ -454,7 +462,7 @@ impl D3d11ZeroCopy {
             self.ctx.PSSetShader(&self.ps, None);
             self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            // Blit Y plane
+            // Blit plane Y
             let vp_y = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -468,7 +476,7 @@ impl D3d11ZeroCopy {
             self.ctx.PSSetShaderResources(0, Some(&[Some(self.srv_y.clone())]));
             self.ctx.Draw(3, 0);
 
-            // Blit UV plane
+            // Blit plane UV
             let vp_uv = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -482,7 +490,7 @@ impl D3d11ZeroCopy {
             self.ctx.PSSetShaderResources(0, Some(&[Some(self.srv_uv.clone())]));
             self.ctx.Draw(3, 0);
 
-            // Unbind SRV/RTV so next frame never hits D3D11 hazard warnings.
+            // Lepas ikatan SRV/RTV agar frame berikutnya tidak memicu peringatan hazard D3D11.
             self.ctx.PSSetShaderResources(0, Some(&[None]));
             self.ctx.OMSetRenderTargets(None, None);
 

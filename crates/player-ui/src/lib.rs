@@ -1,6 +1,6 @@
-//! Floating HUD, auto-hiding borderless title bar, tabbed settings panel,
-//! playlist & chapter drawer, subtitle overlay, keybinding matcher, and
-//! `config.toml` hot-reload watcher.
+//! HUD mengambang, bilah judul borderless yang sembunyi otomatis, panel pengaturan bertab,
+//! laci daftar putar & bab, overlay subtitel, pencocok pintasan keyboard, dan
+//! pemantau hot-reload `config.toml`.
 
 use crossbeam_channel::Receiver;
 use egui::{
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub const LUCIDE_FONT: &[u8] = include_bytes!("../../../assets/lucide.ttf");
 
-/// Lucide icon codepoints (from `lucide-static` font).
+/// Codepoint ikon Lucide (dari font `lucide-static`).
 pub mod ic {
     pub const PLAY: &str = "\u{E13C}";
     pub const PAUSE: &str = "\u{E12E}";
@@ -108,6 +108,7 @@ pub struct KeyMap {
 }
 
 impl KeyMap {
+    /// Membangun peta pintasan keyboard dari konfigurasi pengguna.
     pub fn from_config(cfg: &Config) -> Self {
         let mut map = HashMap::new();
         for (action, chords) in &cfg.keys {
@@ -120,6 +121,7 @@ impl KeyMap {
         Self { map }
     }
 
+    /// Mencari nama aksi yang terikat pada kombinasi tombol pengubah dan tombol tertentu.
     pub fn lookup(&self, ctrl: bool, shift: bool, alt: bool, key: &str) -> Option<&str> {
         self.map
             .get(&(ctrl, shift, alt, key.to_ascii_lowercase()))
@@ -127,6 +129,7 @@ impl KeyMap {
     }
 }
 
+/// Mem-parsing string kombinasi tombol seperti `"Ctrl+Shift+P"` menjadi tuple modifier dan nama tombol.
 fn parse_chord(s: &str) -> Option<(bool, bool, bool, String)> {
     let mut ctrl = false;
     let mut shift = false;
@@ -144,6 +147,7 @@ fn parse_chord(s: &str) -> Option<(bool, bool, bool, String)> {
     key.map(|k| (ctrl, shift, alt, k))
 }
 
+/// Mengonversi nama aksi dari konfigurasi menjadi `UiAction` yang sesuai.
 pub fn action_from_name(name: &str, cfg: &Config) -> Option<UiAction> {
     Some(match name {
         "play_pause" => UiAction::PlayPause,
@@ -185,7 +189,7 @@ pub fn action_from_name(name: &str, cfg: &Config) -> Option<UiAction> {
     })
 }
 
-/// Watches `config.toml` and delivers freshly parsed `Config` values.
+/// Memantau `config.toml` dan mengirim ulang nilai `Config` terbaru saat file berubah.
 pub struct ConfigWatcher {
     _watcher: Option<RecommendedWatcher>,
     rx: Receiver<()>,
@@ -194,6 +198,7 @@ pub struct ConfigWatcher {
 }
 
 impl ConfigWatcher {
+    /// Membuat pemantau file untuk jalur konfigurasi yang ditentukan.
     pub fn new(path: PathBuf) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(4);
         let dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
@@ -219,6 +224,7 @@ impl ConfigWatcher {
         Self { _watcher: watcher, rx, path, last_reload: Instant::now() }
     }
 
+    /// Memeriksa apakah file konfigurasi berubah dan memuat ulang nilainya dengan debounce 120 ms.
     pub fn poll(&mut self) -> Option<Config> {
         let mut changed = false;
         while self.rx.try_recv().is_ok() {
@@ -296,6 +302,7 @@ pub struct UiState {
 }
 
 impl Default for UiState {
+    /// Membuat state UI bawaan untuk pemutar video.
     fn default() -> Self {
         Self {
             show_settings: false,
@@ -314,14 +321,17 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// Memperbarui waktu aktivitas terakhir agar HUD dan kursor tetap terlihat.
     pub fn poke(&mut self) {
         self.last_activity = Instant::now();
     }
 
+    /// Menampilkan pesan toast sementara di pojok kiri atas selama beberapa detik.
     pub fn toast(&mut self, msg: impl Into<String>) {
         self.osd_toast = Some((msg.into(), Instant::now()));
     }
 
+    /// Menentukan apakah HUD harus ditampilkan berdasarkan status video, hover, dan batas waktu diam.
     pub fn hud_visible(&self, cfg: &Config, has_video: bool) -> bool {
         !has_video
             || self.show_settings
@@ -331,6 +341,7 @@ impl UiState {
             || self.last_activity.elapsed() < Duration::from_millis(cfg.general.osd_timeout_ms)
     }
 
+    /// Merender seluruh elemen UI egui dan mengumpulkan aksi yang dipicu pengguna pada frame ini.
     pub fn draw(&mut self, ctx: &egui::Context, snap: &UiSnapshot<'_>) -> Vec<UiAction> {
         let mut actions = Vec::new();
         let accent = hex_to_color(&snap.cfg.theme.accent, Color32::from_rgb(0xFF, 0x6B, 0x00));
@@ -343,7 +354,7 @@ impl UiState {
         let muted_fg = Color32::from_rgba_unmultiplied(220, 224, 232, 165);
         let radius = CornerRadius::same(snap.cfg.theme.corner_radius.round().clamp(8.0, 12.0) as u8);
 
-        // Apply egui::Style only when Theme changes (zero per-frame Style clone/BTreeMap alloc).
+        // Terapkan egui::Style hanya saat Theme berubah (tanpa kloning Style atau alokasi BTreeMap tiap frame).
         if self.applied_theme.as_ref() != Some(&snap.cfg.theme) {
             let mut style = (*ctx.style()).clone();
             style.visuals.dark_mode = true;
@@ -363,15 +374,15 @@ impl UiState {
             self.applied_theme = Some(snap.cfg.theme.clone());
         }
 
-        // 1. Subtitles (always visible when active).
+        // 1. Subtitel (selalu terlihat saat aktif).
         self.draw_subtitles(ctx, snap);
 
-        // 2. Empty state / Drop zone.
+        // 2. Kondisi kosong / Zona drop file.
         if !snap.info.has_video && !snap.info.has_audio {
             self.draw_empty_state(ctx, snap, panel_bg, border, radius, accent, accent_fg, fg, muted_fg, &mut actions);
         }
 
-        // 3. Transient OSD toast (top-left below titlebar).
+        // 3. Toast OSD sementara (kiri atas di bawah bilah judul).
         if let Some((msg, at)) = &self.osd_toast {
             if at.elapsed() < Duration::from_millis(1600) {
                 egui::Area::new("osd-toast".into())
@@ -392,7 +403,7 @@ impl UiState {
             }
         }
 
-        // 4. Stats / Media info overlay (top-right, toggled with `I`).
+        // 4. Overlay statistik / info media (kanan atas, dibuka dengan `I`).
         if self.show_info {
             egui::Area::new("media-info".into())
                 .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 48.0))
@@ -431,10 +442,10 @@ impl UiState {
             return actions;
         }
 
-        // 5. Auto-hiding borderless title bar.
+        // 5. Bilah judul borderless yang sembunyi otomatis.
         self.draw_titlebar(ctx, snap, panel_bg, border, fg, muted_fg, &mut actions);
 
-        // 6. Floating Skip Intro pill (only when playback is inside an intro chapter).
+        // 6. Pil Lewati Intro mengambang (hanya saat pemutaran berada di dalam bab intro).
         if snap.info.has_video && is_in_intro_chapter(&snap.info.chapters, snap.pos) {
             egui::Area::new("skip-intro-pill".into())
                 .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-24.0, -104.0))
@@ -453,7 +464,7 @@ impl UiState {
                 });
         }
 
-        // 7. Floating bottom control bar.
+        // 7. Bilah kontrol bawah mengambang.
         let screen = ctx.screen_rect();
         let hud_w = (screen.width() - 32.0).clamp(360.0, 920.0);
         egui::Area::new("floating-hud".into())
@@ -469,7 +480,7 @@ impl UiState {
                         let dur = snap.info.duration.max(0.0);
                         let mut slider_pos = if self.seeking { self.seek_val } else { snap.pos };
 
-                        // Seekbar with active track fill.
+                        // Seekbar dengan isian jalur aktif.
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(fmt_time(slider_pos)).size(12.5).color(muted_fg));
                             let track_w = (ui.available_width() - 52.0).max(80.0);
@@ -488,7 +499,7 @@ impl UiState {
 
                         ui.add_space(4.0);
 
-                        // Transport & icon buttons row.
+                        // Baris tombol transport & ikon.
                         ui.horizontal(|ui| {
                             let b = &snap.cfg.buttons;
                             let play_icon = if snap.paused { ic::PLAY } else { ic::PAUSE };
@@ -608,7 +619,7 @@ impl UiState {
                     });
             });
 
-        // 8. Tools popover (A-B Repeat, Rotate, Flip).
+        // 8. Popover alat (Ulang A-B, Putar, Balik).
         if self.show_tools {
             egui::Area::new("tools-popover".into())
                 .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-140.0, -104.0))
@@ -693,12 +704,12 @@ impl UiState {
                 });
         }
 
-        // 9. Tabbed Settings panel.
+        // 9. Panel Pengaturan bertab.
         if self.show_settings {
             self.draw_settings(ctx, snap, panel_bg, border, radius, accent, accent_fg, fg, muted_fg, &mut actions);
         }
 
-        // 10. Playlist & Chapters drawer.
+        // 10. Laci Daftar Putar & Bab.
         if self.show_playlist {
             egui::Area::new("playlist-drawer".into())
                 .anchor(Align2::LEFT_BOTTOM, Vec2::new(16.0, -104.0))
@@ -755,6 +766,7 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Menggambar bilah judul borderless kustom lengkap dengan tombol jendela dan area seret.
     fn draw_titlebar(
         &self,
         ctx: &egui::Context,
@@ -822,6 +834,7 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Menggambar tampilan kosong berisi zona drop file dan daftar file terbaru.
     fn draw_empty_state(
         &self,
         ctx: &egui::Context,
@@ -909,6 +922,7 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Menggambar panel pengaturan bertab untuk pemutaran, video, warna, dan subtitel.
     fn draw_settings(
         &mut self,
         ctx: &egui::Context,
@@ -1082,6 +1096,7 @@ impl UiState {
             });
     }
 
+    /// Merender teks subtitel aktif di bagian bawah layar beserta garis tepi atau latar belakang.
     fn draw_subtitles(&mut self, ctx: &egui::Context, snap: &UiSnapshot<'_>) {
         let lines = snap.subs.current_text(snap.pos);
         if lines.is_empty() {
@@ -1146,6 +1161,7 @@ impl UiState {
     }
 }
 
+/// Menggambar tombol ikon bundar dengan status aktif dan tooltip opsional.
 fn icon_btn(
     ui: &mut egui::Ui,
     icon: &str,
@@ -1163,6 +1179,7 @@ fn icon_btn(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Menggambar tombol baris di dalam popover alat.
 fn tool_row_btn(
     ui: &mut egui::Ui,
     icon: &str,
@@ -1183,6 +1200,7 @@ fn tool_row_btn(
     ui.add_sized([ui.available_width(), 26.0], btn)
 }
 
+/// Menggambar kontrol pilihan bersegmen untuk memilih satu nilai dari beberapa opsi.
 fn segmented_control<'a>(
     ui: &mut egui::Ui,
     options: &[&'a str],
@@ -1217,6 +1235,7 @@ fn segmented_control<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Menggambar slider dengan label rata kiri dan pembacaan nilai rata kanan.
 fn aligned_slider(
     ui: &mut egui::Ui,
     label: &str,
@@ -1256,7 +1275,7 @@ fn aligned_slider(
     changed
 }
 
-/// Custom seekbar / slider with active track fill on the left of the knob.
+/// Menggambar seekbar / slider kustom dengan isian jalur aktif di sebelah kiri kenop.
 fn draw_seekbar(
     ui: &mut egui::Ui,
     val: &mut f64,
@@ -1307,6 +1326,7 @@ fn draw_seekbar(
     resp
 }
 
+/// Menggambar persegi panjang bergaris putus-putus untuk zona drop file.
 fn draw_dashed_rect(
     painter: &egui::Painter,
     rect: Rect,
@@ -1338,6 +1358,7 @@ fn draw_dashed_rect(
     let _ = StrokeKind::Outside;
 }
 
+/// Mengonversi string warna hex menjadi `Color32` atau mengembalikan warna cadangan jika gagal.
 pub fn hex_to_color(s: &str, fallback: Color32) -> Color32 {
     match parse_hex_color(s) {
         Some([r, g, b, a]) => Color32::from_rgba_unmultiplied(r, g, b, a),
@@ -1345,6 +1366,7 @@ pub fn hex_to_color(s: &str, fallback: Color32) -> Color32 {
     }
 }
 
+/// Memilih warna teks hitam atau putih agar tetap kontras di atas warna latar `bg`.
 fn contrast_text(bg: Color32) -> Color32 {
     let luma = 0.2126 * bg.r() as f32 + 0.7152 * bg.g() as f32 + 0.0722 * bg.b() as f32;
     if luma > 125.0 {

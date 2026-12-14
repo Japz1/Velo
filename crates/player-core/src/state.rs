@@ -1,6 +1,6 @@
 use crate::Chapter;
 
-/// A-B repeat state machine. `L` cycles: Off -> A set -> A+B set -> Off.
+/// Mesin status pengulangan A-B. `L` berputar: Off -> A terpasang -> A+B terpasang -> Off.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AbRepeat {
     #[default]
@@ -10,6 +10,7 @@ pub enum AbRepeat {
 }
 
 impl AbRepeat {
+    /// Memutar status pengulangan A-B berdasarkan waktu `now` saat ini.
     pub fn cycle(&mut self, now: f64) {
         *self = match *self {
             AbRepeat::Off => AbRepeat::A(now),
@@ -19,7 +20,7 @@ impl AbRepeat {
         };
     }
 
-    /// Returns the seek target when `pts >= point_b`.
+    /// Mengembalikan target seek saat `pts >= point_b`.
     pub fn check(&self, pts: f64) -> Option<f64> {
         match *self {
             AbRepeat::Ab(a, b) if pts >= b => Some(a),
@@ -27,6 +28,7 @@ impl AbRepeat {
         }
     }
 
+    /// Mengembalikan label teks status A-B untuk ditampilkan di UI.
     pub fn label(&self) -> String {
         match *self {
             AbRepeat::Off => "A-B off".into(),
@@ -36,7 +38,7 @@ impl AbRepeat {
     }
 }
 
-/// Video rotation in degrees clockwise.
+/// Rotasi video dalam derajat searah jarum jam.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Transform {
     pub rotation: u32,
@@ -45,22 +47,26 @@ pub struct Transform {
 }
 
 impl Transform {
+    /// Memutar video 90 derajat searah jarum jam.
     pub fn rotate_cw(&mut self) {
         self.rotation = (self.rotation + 90) % 360;
     }
+    /// Memutar video 90 derajat berlawanan arah jarum jam.
     pub fn rotate_ccw(&mut self) {
         self.rotation = (self.rotation + 270) % 360;
     }
+    /// Mengembalikan `true` jika rotasi menukar orientasi lebar dan tinggi (90 atau 270 derajat).
     pub fn is_portrait_swap(&self) -> bool {
         self.rotation == 90 || self.rotation == 270
     }
 }
 
-/// Chapter-based skip helpers.
+/// Mencari indeks bab yang mencakup waktu `pts`.
 pub fn find_chapter(chapters: &[Chapter], pts: f64) -> Option<usize> {
     chapters.iter().position(|c| pts >= c.start && pts < c.end)
 }
 
+/// Mengembalikan `true` jika judul bab cocok dengan salah satu kata kunci.
 fn title_matches(title: &str, keys: &[&str]) -> bool {
     let t = title.to_ascii_lowercase();
     keys.iter().any(|k| {
@@ -74,15 +80,15 @@ fn title_matches(title: &str, keys: &[&str]) -> bool {
 const INTRO_KEYS: &[&str] = &["intro", "opening", "op", "prologue", "recap", "opening credits"];
 const OUTRO_KEYS: &[&str] = &["outro", "ending", "ed", "credits", "end credits", "preview", "next episode"];
 
-/// Returns true when `pts` is inside a chapter whose title looks like an intro.
+/// Mengembalikan `true` saat `pts` berada di dalam bab yang judulnya menyerupai intro.
 pub fn is_in_intro_chapter(chapters: &[Chapter], pts: f64) -> bool {
     find_chapter(chapters, pts)
         .map(|i| title_matches(&chapters[i].title, INTRO_KEYS))
         .unwrap_or(false)
 }
 
-/// Skip-intro target: end of the current intro chapter, else the end of the
-/// first intro chapter ahead within 10 minutes, else `pts + fallback`.
+/// Target lewati intro: akhir bab intro saat ini, atau akhir bab intro pertama
+/// dalam 10 menit ke depan, atau `pts + fallback`.
 pub fn skip_intro_target(chapters: &[Chapter], pts: f64, fallback: f64) -> f64 {
     if let Some(i) = find_chapter(chapters, pts) {
         if title_matches(&chapters[i].title, INTRO_KEYS) {
@@ -98,18 +104,18 @@ pub fn skip_intro_target(chapters: &[Chapter], pts: f64, fallback: f64) -> f64 {
     pts + fallback
 }
 
-/// Skip-outro target: `None` means "jump to end / next playlist item".
+/// Target lewati outro: `None` berarti lompat ke akhir atau item daftar putar berikutnya.
 pub fn skip_outro_target(chapters: &[Chapter], pts: f64) -> Option<f64> {
     let i = find_chapter(chapters, pts)?;
     if title_matches(&chapters[i].title, OUTRO_KEYS) {
-        // Jump past every consecutive outro-like chapter.
+        // Lompati semua bab mirip outro yang berurutan.
         let mut j = i;
         while j + 1 < chapters.len() && title_matches(&chapters[j + 1].title, OUTRO_KEYS) {
             j += 1;
         }
         return chapters.get(j + 1).map(|c| c.start);
     }
-    // Not inside an outro: jump to the start of the next outro chapter if any.
+    // Tidak berada di dalam outro: lompat ke awal bab outro berikutnya jika ada.
     chapters
         .iter()
         .skip(i + 1)
@@ -117,6 +123,7 @@ pub fn skip_outro_target(chapters: &[Chapter], pts: f64) -> Option<f64> {
         .map(|c| c.end)
 }
 
+/// Memformat durasi dalam detik menjadi string `HH:MM:SS` atau `MM:SS`.
 pub fn fmt_time(t: f64) -> String {
     let t = t.max(0.0);
     let s = t as u64;
