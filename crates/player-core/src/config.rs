@@ -53,9 +53,9 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            accent: "#0078D4".into(),
+            accent: "#FF6B00".into(),
             background: "#000000".into(),
-            panel: "#1C1C20".into(),
+            panel: "#191614".into(),
             foreground: "#FFFFFF".into(),
             hud_opacity: 0.88,
             backdrop: "mica".into(),

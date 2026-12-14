@@ -25,7 +25,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowAttributes, WindowId};
 
 fn main() -> Result<()> {
     let boot_time = Instant::now();
@@ -83,6 +83,8 @@ struct PlayerApp {
     cursor_hidden: bool,
     file_hovered: bool,
     needs_redraw: bool,
+    was_maximized_before_fs: bool,
+    in_resize_border: bool,
     cursor_pos: winit::dpi::PhysicalPosition<f64>,
     window_title: String,
 }
@@ -134,6 +136,8 @@ impl PlayerApp {
             cursor_hidden: false,
             file_hovered: false,
             needs_redraw: true,
+            was_maximized_before_fs: false,
+            in_resize_border: false,
             cursor_pos: winit::dpi::PhysicalPosition::new(0.0, 0.0),
             window_title: "Velo".into(),
         }
@@ -201,6 +205,26 @@ impl PlayerApp {
             }
         }
         self.egui_ctx.set_fonts(fonts);
+    }
+
+    fn set_fullscreen_mode(&mut self, enter: bool) {
+        let Some(w) = &self.window else { return };
+        if enter {
+            self.was_maximized_before_fs = w.is_maximized();
+            if self.was_maximized_before_fs {
+                w.set_maximized(false);
+            }
+            win11::set_fullscreen_corners(w, true, self.cfg.theme.rounded_corners);
+            w.set_fullscreen(Some(Fullscreen::Borderless(w.current_monitor())));
+        } else {
+            w.set_fullscreen(None);
+            win11::set_fullscreen_corners(w, false, self.cfg.theme.rounded_corners);
+            if self.was_maximized_before_fs {
+                w.set_maximized(true);
+                self.was_maximized_before_fs = false;
+            }
+        }
+        self.needs_redraw = true;
     }
 
     fn ensure_audio(&mut self) {
@@ -493,24 +517,17 @@ impl PlayerApp {
                 }
             }
             UiAction::ToggleFullscreen => {
-                if let Some(w) = &self.window {
-                    let next = if w.fullscreen().is_some() {
-                        None
-                    } else {
-                        Some(Fullscreen::Borderless(None))
-                    };
-                    w.set_fullscreen(next);
-                }
+                let is_fs = self.window.as_ref().and_then(|w| w.fullscreen()).is_some();
+                self.set_fullscreen_mode(!is_fs);
             }
             UiAction::ExitFullscreen => {
-                if let Some(w) = &self.window {
-                    if w.fullscreen().is_some() {
-                        w.set_fullscreen(None);
-                    } else if self.ui.show_tools || self.ui.show_settings || self.ui.show_playlist {
-                        self.ui.show_tools = false;
-                        self.ui.show_settings = false;
-                        self.ui.show_playlist = false;
-                    }
+                let is_fs = self.window.as_ref().and_then(|w| w.fullscreen()).is_some();
+                if is_fs {
+                    self.set_fullscreen_mode(false);
+                } else if self.ui.show_tools || self.ui.show_settings || self.ui.show_playlist {
+                    self.ui.show_tools = false;
+                    self.ui.show_settings = false;
+                    self.ui.show_playlist = false;
                 }
             }
             UiAction::OpenFile => {
@@ -539,7 +556,10 @@ impl PlayerApp {
                 }
             }
             UiAction::ToggleMaximizeWindow => {
-                if let Some(w) = &self.window {
+                let is_fs = self.window.as_ref().and_then(|w| w.fullscreen()).is_some();
+                if is_fs {
+                    self.set_fullscreen_mode(false);
+                } else if let Some(w) = &self.window {
                     w.set_maximized(!w.is_maximized());
                 }
             }
@@ -874,6 +894,7 @@ impl ApplicationHandler for PlayerApp {
         let attrs = WindowAttributes::default()
             .with_title("Velo")
             .with_decorations(false)
+            .with_resizable(true)
             .with_visible(false)
             .with_min_inner_size(LogicalSize::new(420.0, 300.0))
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
@@ -955,6 +976,16 @@ impl ApplicationHandler for PlayerApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         self.needs_redraw = true;
+        if let WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } = &event {
+            if let Some(w) = &self.window {
+                if !w.is_maximized() && w.fullscreen().is_none() {
+                    if let Some(dir) = resize_direction(self.cursor_pos, w.inner_size(), w.scale_factor()) {
+                        let _ = w.drag_resize_window(dir);
+                        return;
+                    }
+                }
+            }
+        }
         let egui_consumed = self
             .egui_winit
             .as_mut()
@@ -973,6 +1004,19 @@ impl ApplicationHandler for PlayerApp {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = position;
                 self.ui.poke();
+                if let Some(w) = &self.window {
+                    if !w.is_maximized() && w.fullscreen().is_none() {
+                        if let Some(dir) = resize_direction(position, w.inner_size(), w.scale_factor()) {
+                            w.set_cursor(resize_cursor(dir));
+                            self.in_resize_border = true;
+                            return;
+                        }
+                    }
+                    if self.in_resize_border {
+                        w.set_cursor(CursorIcon::Default);
+                        self.in_resize_border = false;
+                    }
+                }
             }
             WindowEvent::HoveredFile(_) => {
                 self.file_hovered = true;
@@ -992,14 +1036,6 @@ impl ApplicationHandler for PlayerApp {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } =>
             {
-                if let Some(w) = &self.window {
-                    if !w.is_maximized() && w.fullscreen().is_none() {
-                        if let Some(dir) = resize_direction(self.cursor_pos, w.inner_size(), w.scale_factor()) {
-                            let _ = w.drag_resize_window(dir);
-                            return;
-                        }
-                    }
-                }
                 if !egui_consumed {
                     self.ui.show_tools = false;
                     self.ui.poke();
@@ -1093,11 +1129,20 @@ impl ApplicationHandler for PlayerApp {
     }
 }
 
+fn resize_cursor(dir: ResizeDirection) -> CursorIcon {
+    match dir {
+        ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
+        ResizeDirection::East | ResizeDirection::West => CursorIcon::EwResize,
+        ResizeDirection::NorthWest | ResizeDirection::SouthEast => CursorIcon::NwseResize,
+        ResizeDirection::NorthEast | ResizeDirection::SouthWest => CursorIcon::NeswResize,
+    }
+}
+
 fn resize_direction(
     pos: winit::dpi::PhysicalPosition<f64>,
     size: winit::dpi::PhysicalSize<u32>,
     scale_factor: f64,
-) -> Option<winit::window::ResizeDirection> {
+) -> Option<ResizeDirection> {
     use winit::window::ResizeDirection as D;
     let m = (8.0 * scale_factor).max(6.0);
     let (x, y) = (pos.x, pos.y);

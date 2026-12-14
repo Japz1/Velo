@@ -1,5 +1,5 @@
 #define MyAppName "Velo"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Velo"
 #define MyAppExeName "Velo.exe"
 #define MyProgId "Velo.media"

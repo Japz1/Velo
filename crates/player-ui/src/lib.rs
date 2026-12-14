@@ -333,9 +333,9 @@ impl UiState {
 
     pub fn draw(&mut self, ctx: &egui::Context, snap: &UiSnapshot<'_>) -> Vec<UiAction> {
         let mut actions = Vec::new();
-        let accent = hex_to_color(&snap.cfg.theme.accent, Color32::from_rgb(0x00, 0x78, 0xD4));
+        let accent = hex_to_color(&snap.cfg.theme.accent, Color32::from_rgb(0xFF, 0x6B, 0x00));
         let accent_fg = contrast_text(accent);
-        let panel_rgb = parse_hex_color(&snap.cfg.theme.panel).unwrap_or([28, 28, 32, 255]);
+        let panel_rgb = parse_hex_color(&snap.cfg.theme.panel).unwrap_or([25, 22, 20, 255]);
         let alpha = (snap.cfg.theme.hud_opacity.clamp(0.85, 0.95) * 255.0) as u8;
         let panel_bg = Color32::from_rgba_unmultiplied(panel_rgb[0], panel_rgb[1], panel_rgb[2], alpha);
         let border = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20));
@@ -1347,7 +1347,7 @@ pub fn hex_to_color(s: &str, fallback: Color32) -> Color32 {
 
 fn contrast_text(bg: Color32) -> Color32 {
     let luma = 0.2126 * bg.r() as f32 + 0.7152 * bg.g() as f32 + 0.0722 * bg.b() as f32;
-    if luma > 160.0 {
+    if luma > 125.0 {
         Color32::from_rgb(0x0B, 0x12, 0x20)
     } else {
         Color32::WHITE
