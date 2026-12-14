@@ -2,7 +2,8 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 
-$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+$cargoBin = if ($env:CARGO_HOME) { Join-Path $env:CARGO_HOME "bin" } else { "D:\.cargo\bin" }
+$env:Path = "$cargoBin;$env:USERPROFILE\.cargo\bin;$env:Path"
 cargo build --release -p player-app
 
 $dist = Join-Path $root "dist\Velo"
