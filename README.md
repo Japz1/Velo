@@ -1,14 +1,20 @@
-# Velo
+<div align="center">
+  <img src="assets/icon.png" alt="Velo Logo" width="96" />
+  <h1>Velo</h1>
+  <p><strong>Native Windows 11 Video Player in Rust</strong></p>
 
-![Version](https://img.shields.io/badge/Version-0.1.0-0078D4)
-![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?logo=windows11&logoColor=white)
-![Rust](https://img.shields.io/badge/Rust-2021%20Edition-CE422B?logo=rust&logoColor=white)
-![GPU](https://img.shields.io/badge/GPU-DirectX%2012%20%2B%20D3D11VA-76B900)
-![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808)
+  ![Version](https://img.shields.io/badge/Version-0.1.0-0078D4?style=flat-square)
+  ![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)
+  ![Rust](https://img.shields.io/badge/Rust-2021%20Edition-CE422B?style=flat-square&logo=rust&logoColor=white)
+  ![GPU](https://img.shields.io/badge/GPU-DirectX%2012%20%2B%20D3D11VA-76B900?style=flat-square)
+  ![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)
+</div>
 
 **Velo** is a native Windows 11 video player written in Rust. It decodes 4K 60fps H.264, 10-bit HEVC (`P010`), and high-bitrate camera footage through a **D3D11VA-to-DirectX 12 zero-copy** GPU pipeline paired with a lock-free WASAPI audio engine.
 
-`[screenshot/demo: Velo playing 4K HDR video with translucent Windows 11 HUD]`
+<p align="center">
+  <img src="assets/screenshots/empty-state.png" alt="Velo Windows 11 Interface" width="820" />
+</p>
 
 ---
 
@@ -90,6 +96,17 @@ backdrop = "mica" # mica | acrylic | tabbed | none
 
 ## Architecture
 
+```mermaid
+flowchart LR
+  File["Media File"] --> Demux["player-demux (FFmpeg)"]
+  Demux -->|"D3D11VA Zero-Copy NT Handle"| Render["player-render (wgpu DX12 + WGSL)"]
+  Demux -->|"SPSC AudioRing"| Audio["player-audio (WASAPI + WSOLA)"]
+  Audio -->|"MasterClock Seqlock"| Render
+  Sub["player-sub (SRT/VTT/ASS)"] --> UI["player-ui (egui HUD)"]
+  Render --> App["player-app (winit + Win11 DWM)"]
+  UI --> App
+```
+
 The workspace ([`Cargo.toml`](Cargo.toml)) separates media I/O, audio, rendering, subtitles, and UI into seven crates:
 
 ```text
@@ -105,7 +122,7 @@ rust-win11-player/
 ├── shaders/             # WGSL passes (yuv_to_rgb, hdr_tonemap, color_grade, upscale_cas)
 ├── installer/           # Inno Setup script and Default Apps registry entries
 ├── scripts/             # Release packaging script (scripts/package.ps1)
-├── assets/              # Application icon and subsetted Lucide icon font
+├── assets/              # Application icon, screenshots, and subsetted Lucide icon font
 └── config.default.toml  # Default configuration template
 ```
 
