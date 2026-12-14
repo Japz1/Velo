@@ -1,37 +1,43 @@
-# Velo
+<div align="center">
+  <img src="assets/icon.png" alt="Velo Logo" width="96" />
+  <h1>Velo</h1>
+  <p><strong>Native Windows 11 4K Video Player in Rust</strong></p>
 
-![Version](https://img.shields.io/badge/Version-0.1.0-0078D4)
-![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?logo=windows11&logoColor=white)
-![Rust](https://img.shields.io/badge/Rust-2021%20Edition-CE422B?logo=rust&logoColor=white)
-![GPU](https://img.shields.io/badge/GPU-DirectX%2012%20%2B%20D3D11VA-76B900)
-![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808)
+  ![Version](https://img.shields.io/badge/Version-0.1.0-0078D4?style=flat-square)
+  ![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)
+  ![Rust](https://img.shields.io/badge/Rust-2021%20Edition-CE422B?style=flat-square&logo=rust&logoColor=white)
+  ![GPU](https://img.shields.io/badge/GPU-DirectX%2012%20%2B%20D3D11VA-76B900?style=flat-square)
+  ![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)
+</div>
 
 **Velo** is a native Windows 11 video player written in Rust. It decodes 4K 60fps H.264, 10-bit HEVC (`P010`), and high-bitrate camera footage through a **D3D11VA-to-DirectX 12 zero-copy** GPU pipeline paired with a lock-free WASAPI audio engine.
 
-`[screenshot/demo: Velo playing 4K HDR video with translucent Windows 11 HUD]`
+<p align="center">
+  <img src="assets/screenshots/empty-state.png" alt="Velo Windows 11 Interface" width="820" />
+</p>
 
 ---
 
-## Why Velo
+## ✨ Why Velo
 
 Windows built-in media players often require paid extensions for `.mkv`, `.ass` subtitles, or camera LPCM/AC3 audio tracks, while older cross-platform players copy 4K frames through system RAM. Velo keeps decoded video planes in VRAM from hardware decode to presentation and runs 100% offline.
 
-- **Zero-Copy 4K GPU Pipeline:** Transfers decoded `NV12` (8-bit) and `P010` (10-bit HEVC) frames from D3D11VA to DirectX 12 (`wgpu`) via shared NT handles and hardware fences, with automatic multi-threaded software fallback.
-- **WGSL Shaders & HDR Output:** Supports native HDR10 (`scRGB`) output, SDR tone-mapping (`ACES`, `Reinhard`, `Clip`) for BT.2020 `PQ`/`HLG` streams, `AMD FidelityFX CAS` and `Lanczos` upscaling, color controls, and `.cube` 3D LUTs.
-- **Lock-Free Audio & Speed Control:** Uses an allocation-free SPSC ring buffer ([`AudioRing`](crates/player-core/src/ring.rs)), a seqlock [`MasterClock`](crates/player-core/src/clock.rs), pitch-preserving WSOLA time-stretching (`0.25x` to `4.0x`), automatic 5.1/7.1 downmixing, and `AV_CHANNEL_ORDER_UNSPEC` normalization for camera PCM (`pcm_s16be`).
-- **Precision Playback Controls:** Non-blocking seeks, **Auto Replay** (`Ctrl+L`), **A-B Repeat** (`R`), forward/backward frame-stepping (`.` / `,`), rotation/flip transforms, and chapter-aware **Skip Intro** pill.
-- **Subtitles & Windows 11 Shell:** Auto-loads external `.srt`, `.vtt`, `.ass`, and `.ssa` files alongside embedded tracks; renders a borderless Mica/Acrylic window with auto-hiding HUD, *Recent Files*, and Windows Default Apps registration for 25 extensions.
+- ⚡ **Zero-Copy 4K GPU Pipeline:** Transfers decoded `NV12` (8-bit) and `P010` (10-bit HEVC) frames from D3D11VA to DirectX 12 (`wgpu`) via shared NT handles and hardware fences, with automatic multi-threaded software fallback.
+- 🎨 **WGSL Shaders & HDR Output:** Supports native HDR10 (`scRGB`) output, SDR tone-mapping (`ACES`, `Reinhard`, `Clip`) for BT.2020 `PQ`/`HLG` streams, `AMD FidelityFX CAS` and `Lanczos` upscaling, color controls, and `.cube` 3D LUTs.
+- 🔊 **Lock-Free Audio & Speed Control:** Uses an allocation-free SPSC ring buffer ([`AudioRing`](crates/player-core/src/ring.rs)), a seqlock [`MasterClock`](crates/player-core/src/clock.rs), pitch-preserving WSOLA time-stretching (`0.25x` to `4.0x`), automatic 5.1/7.1 downmixing, and `AV_CHANNEL_ORDER_UNSPEC` normalization for camera PCM (`pcm_s16be`).
+- 🎛️ **Precision Playback Controls:** Non-blocking seeks, **Auto Replay** (`Ctrl+L`), **A-B Repeat** (`R`), forward/backward frame-stepping (`.` / `,`), rotation/flip transforms, and chapter-aware **Skip Intro** pill.
+- 💬 **Subtitles & Windows 11 Shell:** Auto-loads external `.srt`, `.vtt`, `.ass`, and `.ssa` files alongside embedded tracks; renders a borderless Mica/Acrylic window with auto-hiding HUD, *Recent Files*, and Windows Default Apps registration for 25 extensions.
 
 ---
 
-## Getting Started
+## 🚀 Getting Started
 
 ### Option 1: Release Binary (Windows 11 x64)
 
 Download the latest release (`v1.0`) from the **Releases** page:
 
-- **Installer (`Velo-setup-win64.exe`):** Installs Velo and registers 25 video and audio extensions in *Windows Settings > Apps > Default apps*.
-- **Portable (`Velo-win64.zip`):** Extract anywhere and run `Velo.exe`.
+- 📦 **Installer (`Velo-setup-win64.exe`):** Installs Velo and registers 25 video and audio extensions in *Windows Settings > Apps > Default apps*.
+- 📁 **Portable (`Velo-win64.zip`):** Extract anywhere and run `Velo.exe`.
 
 ### Option 2: Build from Source
 
@@ -75,7 +81,7 @@ accent = "#0078D4"
 backdrop = "mica" # mica | acrylic | tabbed | none
 ```
 
-### Keyboard Shortcuts
+### ⌨️ Keyboard Shortcuts
 
 | Shortcut | Action | Shortcut | Action |
 | :--- | :--- | :--- | :--- |
@@ -88,7 +94,18 @@ backdrop = "mica" # mica | acrylic | tabbed | none
 
 ---
 
-## Architecture
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+  File["Media File"] --> Demux["player-demux (FFmpeg)"]
+  Demux -->|"D3D11VA Zero-Copy NT Handle"| Render["player-render (wgpu DX12 + WGSL)"]
+  Demux -->|"SPSC AudioRing"| Audio["player-audio (WASAPI + WSOLA)"]
+  Audio -->|"MasterClock Seqlock"| Render
+  Sub["player-sub (SRT/VTT/ASS)"] --> UI["player-ui (egui HUD)"]
+  Render --> App["player-app (winit + Win11 DWM)"]
+  UI --> App
+```
 
 The workspace ([`Cargo.toml`](Cargo.toml)) separates media I/O, audio, rendering, subtitles, and UI into seven crates:
 
@@ -105,20 +122,20 @@ rust-win11-player/
 ├── shaders/             # WGSL passes (yuv_to_rgb, hdr_tonemap, color_grade, upscale_cas)
 ├── installer/           # Inno Setup script and Default Apps registry entries
 ├── scripts/             # Release packaging script (scripts/package.ps1)
-├── assets/              # Application icon and subsetted Lucide icon font
+├── assets/              # Application icon, screenshots, and subsetted Lucide icon font
 └── config.default.toml  # Default configuration template
 ```
 
 ---
 
-## Getting Help
+## 💬 Getting Help
 
 - **Bug Reports & Feature Requests:** Open an issue in the repository **Issues** tab and include your Windows 11 build, GPU model, and `RUST_LOG=info` output when reporting playback issues.
 - **Configuration Reference:** Check [`config.default.toml`](config.default.toml) for all supported general, theme, button, subtitle, and keybinding options.
 
 ---
 
-## Maintaining & Contributing
+## 🤝 Maintaining & Contributing
 
 Maintained by the repository owner. Contributions are welcome:
 
