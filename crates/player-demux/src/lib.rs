@@ -759,7 +759,7 @@ fn drain_video_frames(
         if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
             return had_hw_error;
         }
-        let frame = match ctx.receive_frame() {
+        let mut frame = match ctx.receive_frame() {
             Ok(f) => f,
             Err(_) => break,
         };
@@ -1085,7 +1085,7 @@ fn drain_audio_frames(
         if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
             return;
         }
-        let frame = match ctx.receive_frame() {
+        let mut frame = match ctx.receive_frame() {
             Ok(f) => f,
             Err(_) => break,
         };
@@ -1107,6 +1107,15 @@ fn drain_audio_frames(
             *silent_until = None;
         }
 
+        if frame.ch_layout().order == ffi::AV_CHANNEL_ORDER_UNSPEC || frame.ch_layout().nb_channels <= 0 {
+            let ch = frame.ch_layout().nb_channels.max(out_channels as i32);
+            unsafe {
+                let raw = frame.as_mut_ptr();
+                ffi::av_channel_layout_uninit(&mut (*raw).ch_layout);
+                ffi::av_channel_layout_default(&mut (*raw).ch_layout, ch);
+            }
+        }
+
         let in_rate = frame.sample_rate.max(8000);
         let in_ch = frame.ch_layout().nb_channels;
         let need_rebuild = match swr {
@@ -1115,19 +1124,12 @@ fn drain_audio_frames(
         };
         if need_rebuild {
             *swr = None;
-            let raw_layout = frame.ch_layout();
-            let fallback_layout;
-            let in_layout = if raw_layout.order == ffi::AV_CHANNEL_ORDER_UNSPEC || raw_layout.nb_channels <= 0 {
-                fallback_layout = AVChannelLayout::from_nb_channels(raw_layout.nb_channels.max(out_channels as i32));
-                &fallback_layout
-            } else {
-                &raw_layout
-            };
+            let in_layout = frame.ch_layout();
             match SwrContext::new(
                 out_layout,
                 ffi::AV_SAMPLE_FMT_FLT,
                 out_rate as i32,
-                in_layout,
+                &in_layout,
                 frame.format,
                 in_rate,
             ) {
@@ -1146,6 +1148,7 @@ fn drain_audio_frames(
         out_frame.set_sample_rate(out_rate as i32);
         if let Err(e) = swr_ctx.convert_frame(Some(&frame), out_frame) {
             log::warn!("swr convert_frame failed: {e}");
+            *swr = None;
             continue;
         }
         let nb = out_frame.nb_samples.max(0) as usize;
