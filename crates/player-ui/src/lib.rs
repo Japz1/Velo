@@ -864,6 +864,7 @@ impl UiState {
                             ui.label(RichText::new(icon).size(42.0).color(icon_col));
                             ui.add_space(8.0);
                             ui.label(RichText::new("Velo").size(20.0).strong().color(fg));
+                            ui.label(RichText::new("by VDayoh").size(11.0).color(muted_fg));
                             ui.add_space(4.0);
                             let sub = if snap.file_hovered {
                                 "Release to play media or load subtitle / LUT"
