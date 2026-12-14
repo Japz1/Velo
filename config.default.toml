@@ -14,9 +14,9 @@ always_on_top = false
 auto_replay = false
 
 [theme]
-accent = "#0078D4"
+accent = "#FF6B00"
 background = "#000000"       # letterbox colour behind the video
-panel = "#1C1C20"
+panel = "#191614"
 foreground = "#FFFFFF"
 hud_opacity = 0.88           # 0.0 - 1.0
 backdrop = "mica"            # mica | acrylic | tabbed | none

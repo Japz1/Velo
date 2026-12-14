@@ -83,6 +83,20 @@ pub fn apply_dwm(window: &Window, backdrop: &str, dark_mode: bool, rounded: bool
     let _ = DWMWCP_DEFAULT;
 }
 
+/// Toggle DWM rounded corners off in fullscreen so borderless fullscreen fills every corner.
+pub fn set_fullscreen_corners(window: &Window, fullscreen: bool, rounded: bool) {
+    let Some(hwnd) = hwnd_of(window) else { return };
+    let corner = if !fullscreen && rounded { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+    }
+}
+
 static HIGH_RES_TIMER: AtomicBool = AtomicBool::new(false);
 
 /// Prevent Windows from turning off the display and enable 1 ms OS timer resolution
