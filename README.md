@@ -54,34 +54,12 @@ Anda mendapatkan pemutar 100% offline dengan ukuran paket ringkas, akselerasi GP
 
 ---
 
-## Instalasi & Penggunaan
+## Rilis & Penggunaan
 
-### A. Pengguna Umum (Siap Pakai)
+Unduh rilis terbaru (`v1.0`) dari halaman **Releases** repositori ini:
 
-1. **Installer Windows 11 (Direkomendasikan):** Jalankan `dist\Velo-setup-win64.exe`, lalu pilih **Velo** di *Windows Settings > Apps > Default apps* untuk membuka file video langsung dengan klik dua kali.
-2. **Portable:** Ekstrak `dist\Velo-win64.zip` ke folder mana saja, lalu jalankan `Velo.exe`.
-
-### B. Developer (Build dari Source)
-
-**Prasyarat di Windows 11 x64:**
-- Rust toolchain (`rustc` & `cargo`) + Visual Studio 2022 Build Tools (*Desktop development with C++* + Windows 11 SDK).
-- FFmpeg 8.x shared dev (`include`, `lib`, `bin`) di `..\deps\ffmpeg`.
-- LLVM/Clang (`libclang.dll` untuk `bindgen`) di `..\deps\llvm\bin`.
-- *(Opsional)* Inno Setup 6 (`ISCC.exe`) di `..\deps\innosetup` untuk membangun installer.
-
-```powershell
-# 1. Masuk ke direktori repositori
-cd rust-win11-player
-
-# 2. Jalankan unit test seluruh workspace
-$env:PATH = "..\deps\ffmpeg\bin;$env:PATH"
-cargo test --workspace
-
-# 3. Build release, paket portable (.zip), dan installer (.exe)
-powershell -ExecutionPolicy Bypass -File .\scripts\package.ps1
-```
-
-Hasil build tersimpan di `dist\Velo\Velo.exe`, `dist\Velo-win64.zip`, dan `dist\Velo-setup-win64.exe`.
+- **Installer (`Velo-setup-win64.exe`):** Pasang aplikasi dan daftarkan **Velo** ke *Windows Settings > Apps > Default apps* untuk 25 ekstensi media.
+- **Portable (`Velo-win64.zip`):** Ekstrak ke folder mana saja, lalu jalankan `Velo.exe`.
 
 ### Pintasan Keyboard Utama
 
