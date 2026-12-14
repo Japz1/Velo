@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/icon.png" alt="Velo Logo" width="96" />
   <h1>Velo</h1>
-  <p><strong>Native Windows 11 Video Player in Rust</strong></p>
+  <p><strong>Fast, Lightweight Windows 11 Media Player in Rust</strong></p>
 
   ![Version](https://img.shields.io/badge/Version-0.1.0-0078D4?style=flat-square)
   ![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)
@@ -10,7 +10,7 @@
   ![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)
 </div>
 
-**Velo** is a native Windows 11 video player written in Rust. It decodes 4K 60fps H.264, 10-bit HEVC (`P010`), and high-bitrate camera footage through a **D3D11VA-to-DirectX 12 zero-copy** GPU pipeline paired with a lock-free WASAPI audio engine.
+**Velo** is a native Windows 11 media player built in Rust. It opens heavy videos, camera footage, and HDR movies instantaneously, keeps CPU and RAM usage low via direct GPU rendering, and runs 100% offline with zero ads or extra codec packs.
 
 <p align="center">
   <img src="assets/screenshots/empty-state.png" alt="Velo Windows 11 Interface" width="820" />
@@ -20,9 +20,9 @@
 
 ## Why Velo
 
-Windows built-in media players often require paid extensions for `.mkv`, `.ass` subtitles, or camera LPCM/AC3 audio tracks, while older cross-platform players copy 4K frames through system RAM. Velo keeps decoded video planes in VRAM from hardware decode to presentation and runs 100% offline.
+Windows built-in players often ask for paid extensions to play `.mkv`, `.ass` subtitles, or camera audio tracks, while older players slow down by copying video frames through system memory. Velo renders everything directly on your GPU and stays responsive even on demanding files.
 
-- **Zero-Copy 4K GPU Pipeline:** Transfers decoded `NV12` (8-bit) and `P010` (10-bit HEVC) frames from D3D11VA to DirectX 12 (`wgpu`) via shared NT handles and hardware fences, with automatic multi-threaded software fallback.
+- **Smooth GPU Playback:** Renders 8-bit and 10-bit videos directly on DirectX 12 without wasting CPU or RAM, with automatic fallback if hardware acceleration is unavailable.
 - **WGSL Shaders & HDR Output:** Supports native HDR10 (`scRGB`) output, SDR tone-mapping (`ACES`, `Reinhard`, `Clip`) for BT.2020 `PQ`/`HLG` streams, `AMD FidelityFX CAS` and `Lanczos` upscaling, color controls, and `.cube` 3D LUTs.
 - **Lock-Free Audio & Speed Control:** Uses an allocation-free SPSC ring buffer ([`AudioRing`](crates/player-core/src/ring.rs)), a seqlock [`MasterClock`](crates/player-core/src/clock.rs), pitch-preserving WSOLA time-stretching (`0.25x` to `4.0x`), automatic 5.1/7.1 downmixing, and `AV_CHANNEL_ORDER_UNSPEC` normalization for camera PCM (`pcm_s16be`).
 - **Precision Playback Controls:** Non-blocking seeks, **Auto Replay** (`Ctrl+L`), **A-B Repeat** (`R`), forward/backward frame-stepping (`.` / `,`), rotation/flip transforms, and chapter-aware **Skip Intro** pill.
