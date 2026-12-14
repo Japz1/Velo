@@ -1,12 +1,12 @@
 //! Low-latency audio output (WASAPI through `cpal`), master clock driver,
-//! volume and pitch-preserving speed control (WSOLA).
+//! volume and pitch-preserving speed control (WSOLA), backed by a lock-free
+//! SPSC `AudioRing` with zero heap allocations on the real-time audio thread.
 
 pub mod wsola;
 
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{Receiver, Sender};
-use player_core::{AudioMsg, MasterClock};
+use player_core::{AudioRing, MasterClock};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -23,7 +23,7 @@ pub struct AudioShared {
     pub eof_serial: AtomicU64,
     /// True while a file with an audio stream is loaded.
     pub active: AtomicBool,
-    /// Frames played since the last seek (for diagnostics / underrun detection).
+    /// Consecutive underrun count since last successful write.
     pub underruns: AtomicU64,
 }
 
@@ -53,14 +53,12 @@ pub struct AudioOutput {
     pub rate: u32,
     pub channels: u16,
     pub device_name: String,
-    tx: Sender<AudioMsg>,
-    rx: Receiver<AudioMsg>,
+    ring: Arc<AudioRing>,
 }
 
 impl AudioOutput {
-    /// Opens the default output device. `chunk_capacity` bounds the queue of
-    /// decoded chunks between the audio decoder and the callback.
-    pub fn open(shared: Arc<AudioShared>, chunk_capacity: usize) -> Result<Self> {
+    /// Opens the default output device with a lock-free SPSC PCM ring (~0.75s capacity).
+    pub fn open(shared: Arc<AudioShared>) -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -71,9 +69,10 @@ impl AudioOutput {
         let config: cpal::StreamConfig = supported.into();
         let rate = config.sample_rate.0;
         let channels = config.channels;
-        let (tx, rx) = crossbeam_channel::bounded::<AudioMsg>(chunk_capacity);
+        // ~0.75s of interleaved f32 PCM rounded up to power-of-two (~512 KB at 48kHz stereo).
+        let ring = Arc::new(AudioRing::new((rate as usize * channels as usize * 3) / 4));
 
-        let mut engine = Engine::new(rx.clone(), shared, rate, channels as usize);
+        let mut engine = Engine::new(ring.clone(), shared, rate, channels as usize);
         let err_fn = |e| log::error!("audio stream error: {e}");
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream(
@@ -85,7 +84,7 @@ impl AudioOutput {
                 None,
             )?,
             cpal::SampleFormat::I16 => {
-                let mut buf = Vec::new();
+                let mut buf = Vec::with_capacity(4096);
                 device.build_output_stream(
                     &config,
                     move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
@@ -100,7 +99,7 @@ impl AudioOutput {
                 )?
             }
             cpal::SampleFormat::U16 => {
-                let mut buf = Vec::new();
+                let mut buf = Vec::with_capacity(4096);
                 device.build_output_stream(
                     &config,
                     move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
@@ -118,21 +117,17 @@ impl AudioOutput {
         };
         stream.play()?;
         log::info!("audio: {device_name} {rate} Hz, {channels} ch, {sample_format:?}");
-        Ok(Self { _stream: stream, rate, channels, device_name, tx, rx })
+        Ok(Self { _stream: stream, rate, channels, device_name, ring })
     }
 
-    /// Sender handed to the audio decoder thread.
-    pub fn sender(&self) -> Sender<AudioMsg> {
-        self.tx.clone()
+    /// Ring buffer handed to the audio decoder thread.
+    pub fn ring(&self) -> Arc<AudioRing> {
+        self.ring.clone()
     }
 
-    /// Drop every queued chunk (used when switching files).
-    pub fn drain(&self) {
-        while self.rx.try_recv().is_ok() {}
-    }
-
-    pub fn queued(&self) -> usize {
-        self.rx.len()
+    /// Atomically discard queued PCM and advance to `new_serial`.
+    pub fn reset(&self, new_serial: u64) {
+        self.ring.reset(new_serial);
     }
 }
 
@@ -145,7 +140,7 @@ fn latency_of(info: &cpal::OutputCallbackInfo) -> f64 {
 }
 
 struct Engine {
-    rx: Receiver<AudioMsg>,
+    ring: Arc<AudioRing>,
     shared: Arc<AudioShared>,
     rate: u32,
     ch: usize,
@@ -153,22 +148,20 @@ struct Engine {
     /// PTS of the first frame in `fifo`.
     fifo_pts: f64,
     serial: u64,
-    eof_pending: Option<u64>,
     wsola: Wsola,
     stretching: bool,
 }
 
 impl Engine {
-    fn new(rx: Receiver<AudioMsg>, shared: Arc<AudioShared>, rate: u32, ch: usize) -> Self {
+    fn new(ring: Arc<AudioRing>, shared: Arc<AudioShared>, rate: u32, ch: usize) -> Self {
         Self {
-            rx,
+            ring,
             shared,
             rate,
             ch,
             fifo: VecDeque::with_capacity(rate as usize * ch),
             fifo_pts: 0.0,
             serial: u64::MAX,
-            eof_pending: None,
             wsola: Wsola::new(rate, ch),
             stretching: false,
         }
@@ -179,47 +172,41 @@ impl Engine {
         self.fifo.clear();
         self.fifo_pts = pts;
         self.wsola.reset();
-        self.eof_pending = None;
     }
 
-    /// Pull decoded chunks until the fifo holds `want` frames.
+    /// Pull decoded PCM samples from the SPSC ring until `fifo` holds `want` frames.
     fn pull(&mut self, want: usize) {
         let expected = self.shared.serial.load(Ordering::Acquire);
         if self.serial != expected {
-            // Stale data in the fifo belongs to a previous segment.
             self.fifo.clear();
             self.wsola.reset();
+            self.serial = expected;
         }
-        while self.fifo.len() / self.ch < want {
-            match self.rx.try_recv() {
-                Ok(AudioMsg::Chunk(c)) => {
-                    if c.serial < expected {
-                        continue;
-                    }
-                    if c.serial != self.serial || self.fifo.is_empty() && self.wsola.out.is_empty() {
-                        self.reset_segment(c.serial, c.pts);
-                    }
-                    self.fifo.extend(c.samples.iter().copied());
-                }
-                Ok(AudioMsg::Eof(s)) => {
-                    if s >= expected {
-                        self.eof_pending = Some(s);
-                    }
-                    break;
-                }
-                Err(_) => break,
+        let cur_samples = self.fifo.len();
+        let want_samples = want * self.ch;
+        if cur_samples >= want_samples {
+            return;
+        }
+        let need = want_samples - cur_samples;
+        let was_empty = self.fifo.is_empty() && self.wsola.out.is_empty();
+        let (_n, anchor) = self.ring.pop_into(need, |s| self.fifo.push_back(s));
+        if let Some((ser, pts)) = anchor {
+            if ser != self.serial {
+                self.reset_segment(ser, pts);
+            } else if was_empty {
+                self.fifo_pts = pts;
             }
         }
     }
 
     fn fill(&mut self, out: &mut [f32], latency: f64) {
-        let shared = self.shared.clone();
-        let clock = &shared.clock;
-        if clock.paused() || !shared.active.load(Ordering::Relaxed) {
+        // Borrow `self.shared` only for short reads so the mutable `self.pull` /
+        // `self.wsola` calls below do not conflict (no Arc clone on the RT thread).
+        if self.shared.clock.paused() || !self.shared.active.load(Ordering::Relaxed) {
             out.iter_mut().for_each(|s| *s = 0.0);
             return;
         }
-        let speed = clock.speed();
+        let speed = self.shared.clock.speed();
         let frames_out = out.len() / self.ch;
         let stretch = (speed - 1.0).abs() > 1e-3;
         if stretch != self.stretching {
@@ -255,12 +242,11 @@ impl Engine {
             written = written.max(avail);
         }
 
-        // Silence for underruns.
         for s in &mut out[written * self.ch..] {
             *s = 0.0;
         }
 
-        let vol = if shared.muted.load(Ordering::Relaxed) { 0.0 } else { shared.volume() };
+        let vol = if self.shared.muted.load(Ordering::Relaxed) { 0.0 } else { self.shared.volume() };
         if (vol - 1.0).abs() > 1e-4 {
             for s in &mut out[..written * self.ch] {
                 *s *= vol;
@@ -268,7 +254,7 @@ impl Engine {
         }
 
         if written > 0 {
-            // PTS of the sample now reaching the speaker.
+            self.shared.underruns.store(0, Ordering::Relaxed);
             let cursor = if stretch {
                 self.fifo_pts + self.wsola.input_cursor() / self.rate as f64
                     - self.wsola.out_frames() as f64 * speed / self.rate as f64
@@ -276,16 +262,17 @@ impl Engine {
                 self.fifo_pts
             };
             let pts = cursor - latency * speed;
-            clock.update(pts.max(0.0));
-        } else if let Some(s) = self.eof_pending {
-            // Audio ended: let the clock free-run so video can finish.
-            clock.set_audio_driven(false);
-            shared.eof_serial.store(s, Ordering::Release);
-        } else if frames_out > 0 {
-            let u = shared.underruns.fetch_add(1, Ordering::Relaxed) + 1;
-            if u > 12 {
-                // Temporarily free-run clock during a long audio stall so video doesn't freeze.
-                clock.set_audio_driven(false);
+            self.shared.clock.update(pts.max(0.0));
+        } else {
+            let expected = self.shared.serial.load(Ordering::Acquire);
+            if self.ring.eof_for(expected) && self.ring.available() == 0 {
+                self.shared.clock.set_audio_driven(false);
+                self.shared.eof_serial.store(expected, Ordering::Release);
+            } else if frames_out > 0 {
+                let u = self.shared.underruns.fetch_add(1, Ordering::Relaxed) + 1;
+                if u > 12 {
+                    self.shared.clock.set_audio_driven(false);
+                }
             }
         }
     }

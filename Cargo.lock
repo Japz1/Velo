@@ -2462,7 +2462,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cpal",
- "crossbeam-channel",
  "log",
  "player-core",
 ]
@@ -2486,6 +2485,7 @@ dependencies = [
  "player-core",
  "player-sub",
  "rsmpeg",
+ "windows 0.58.0",
 ]
 
 [[package]]
@@ -2498,6 +2498,7 @@ dependencies = [
  "log",
  "player-core",
  "wgpu",
+ "windows 0.58.0",
 ]
 
 [[package]]

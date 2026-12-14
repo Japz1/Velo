@@ -10,3 +10,4 @@ rsmpeg.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
 anyhow.workspace = true
+windows.workspace = true

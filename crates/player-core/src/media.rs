@@ -64,7 +64,20 @@ pub struct Plane {
     pub height: u32,
 }
 
-/// A decoded picture ready for GPU upload.
+/// Zero-copy D3D11 -> DX12 shared GPU plane textures + shared fence sync.
+/// `owner` keeps the underlying Windows NT handles alive until the renderer drops them.
+#[derive(Clone, Debug)]
+pub struct GpuSharedPlanes {
+    pub generation: u64,
+    pub slot: usize,
+    pub y_handle: usize,
+    pub uv_handle: usize,
+    pub fence_handle: usize,
+    pub fence_value: u64,
+    pub owner: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+/// A decoded picture ready for GPU upload or direct zero-copy DX12 sampling.
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub serial: u64,
@@ -75,6 +88,7 @@ pub struct VideoFrame {
     pub layout: PixelLayout,
     pub color: ColorInfo,
     pub planes: Vec<Plane>,
+    pub gpu_planes: Option<GpuSharedPlanes>,
     pub hw_decoded: bool,
     /// Pixel (sample) aspect ratio; 1.0 for square pixels.
     pub sample_aspect: f32,

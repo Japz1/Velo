@@ -1,6 +1,7 @@
 //! Windows 11 native integration: DWM Mica/Acrylic/Tabbed backdrop,
 //! dark titlebar, rounded corners, display-sleep inhibition, and DXGI HDR check.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -10,13 +11,14 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED,
-    WM_SETICON,
+    LoadImageW, MessageBoxW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE,
+    LR_SHARED, MB_ICONERROR, MB_OK, WM_SETICON,
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -81,13 +83,22 @@ pub fn apply_dwm(window: &Window, backdrop: &str, dark_mode: bool, rounded: bool
     let _ = DWMWCP_DEFAULT;
 }
 
-/// Prevent Windows from turning off the display while video is playing.
+static HIGH_RES_TIMER: AtomicBool = AtomicBool::new(false);
+
+/// Prevent Windows from turning off the display and enable 1 ms OS timer resolution
+/// for jitter-free 24/60fps frame pacing while video is actively playing.
 pub fn inhibit_sleep(playing: bool) {
     unsafe {
         if playing {
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            if !HIGH_RES_TIMER.swap(true, Ordering::AcqRel) {
+                timeBeginPeriod(1);
+            }
         } else {
             SetThreadExecutionState(ES_CONTINUOUS);
+            if HIGH_RES_TIMER.swap(false, Ordering::AcqRel) {
+                timeEndPeriod(1);
+            }
         }
     }
 }
@@ -114,5 +125,14 @@ pub fn monitor_supports_hdr() -> bool {
             ai += 1;
         }
         false
+    }
+}
+
+/// Show a native Windows error dialog (used when fatal startup errors occur without a console).
+pub fn show_error_box(title: &str, msg: &str) {
+    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let m: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(None, PCWSTR(m.as_ptr()), PCWSTR(t.as_ptr()), MB_OK | MB_ICONERROR);
     }
 }

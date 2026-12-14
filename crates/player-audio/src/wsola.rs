@@ -14,6 +14,8 @@ pub struct Wsola {
     search: usize,
     window: Vec<f32>,
     overlap: Vec<f32>,
+    /// Pre-allocated scratch buffer for cross-correlation (zero alloc in WASAPI callback).
+    refv: Vec<f32>,
     /// Ideal analysis position (frames, relative to fifo front).
     ideal: f64,
     /// Natural continuation of previous segment (frames, relative to fifo front).
@@ -37,9 +39,10 @@ impl Wsola {
             search,
             window,
             overlap: vec![0.0; hs * ch],
+            refv: Vec::with_capacity(hs.div_ceil(2)),
             ideal: 0.0,
             natural: None,
-            out: VecDeque::with_capacity(n * ch * 2),
+            out: VecDeque::with_capacity(n * ch * 4),
         }
     }
 
@@ -91,14 +94,17 @@ impl Wsola {
                     }
                     s
                 };
-                let refv: Vec<f32> = (0..self.hs).step_by(2).map(|i| mono(nat, i)).collect();
+                self.refv.clear();
+                for i in (0..self.hs).step_by(2) {
+                    self.refv.push(mono(nat, i));
+                }
                 let mut c = lo;
                 while c <= hi {
                     let mut dot = 0.0f32;
                     let mut energy = 1e-9f32;
                     for (k, i) in (0..self.hs).step_by(2).enumerate() {
                         let v = mono(c, i);
-                        dot += v * refv[k];
+                        dot += v * self.refv[k];
                         energy += v * v;
                     }
                     let score = dot / energy.sqrt();

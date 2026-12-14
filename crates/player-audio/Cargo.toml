@@ -6,6 +6,5 @@ edition.workspace = true
 [dependencies]
 player-core.workspace = true
 cpal.workspace = true
-crossbeam-channel.workspace = true
 log.workspace = true
 anyhow.workspace = true

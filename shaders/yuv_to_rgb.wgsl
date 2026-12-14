@@ -9,7 +9,7 @@ struct YuvParams {
     row2: vec4<f32>,
     offset: vec4<f32>,
     plane_layout: u32, // 0 = semi-planar (Y + UV), 1 = planar (Y, U, V)
-    transfer: u32,    // 0 = SDR, 1 = PQ, 2 = HLG
+    transfer: u32,    // 0 = SDR->linear, 1 = PQ, 2 = HLG, 3 = SDR fast-path (keep perceptual sRGB)
     bt2020: u32,      // 1 = convert BT.2020 primaries to BT.709
     bit_scale: f32,   // multiplier for raw normalised samples (LSB-aligned 10-bit)
     misc: vec4<f32>,  // x = SDR white nits
@@ -43,6 +43,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         lin = pq_eotf(rgb) * (10000.0 / p.misc.x);
     } else if (p.transfer == 2u) {
         lin = hlg_to_display(rgb) * (1000.0 / p.misc.x);
+    } else if (p.transfer == 3u) {
+        return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     } else {
         lin = srgb_to_linear(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
     }

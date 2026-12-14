@@ -1,45 +1,84 @@
 //! Media demuxer and decoder pipeline.
 //!
 //! Spawns three worker threads for each opened file:
-//! 1. Demuxer thread: reads container packets into bounded packet queues,
-//!    handles seeks, and feeds embedded text subtitle packets into `SharedSubs`.
-//! 2. Video decoder thread: decodes packets (D3D11VA hardware acceleration with
-//!    automatic multi-threaded software fallback) into the bounded frame queue.
-//! 3. Audio decoder thread: decodes and resamples audio into `f32` chunks for
-//!    the audio thread.
+//! 1. Demuxer thread: reads container packets within a strict 24 MB byte budget,
+//!    handles instant zero-sleep seeks, and feeds embedded text subtitle packets.
+//! 2. Video decoder thread: decodes packets (D3D11VA zero-copy DX12 interop with
+//!    automatic mid-stream multi-threaded software fallback) into the frame queue.
+//! 3. Audio decoder thread: decodes and resamples audio directly into a lock-free
+//!    SPSC `AudioRing` using a single reused `AVFrame` (zero per-packet heap alloc).
+
+pub mod d3d11_interop;
 
 use anyhow::{anyhow, Context, Result};
 use crossbeam_channel::{Receiver, Sender};
+use d3d11_interop::D3d11ZeroCopy;
 use player_core::{
-    AudioChunk, AudioMsg, Chapter, ColorInfo, ColorMatrix, MediaInfo, PixelLayout, Plane,
-    SharedMediaInfo, StreamInfo, StreamKind, Transfer, VideoFrame, VideoMsg,
+    AudioRing, Chapter, ColorInfo, ColorMatrix, MediaInfo, PixelLayout, Plane, SharedMediaInfo,
+    StreamInfo, StreamKind, Transfer, VideoFrame, VideoMsg,
 };
 use player_sub::{decode_packet_text, is_text_codec, Cue, SharedSubs, Track, TrackSource};
-use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVPacket};
+use rsmpeg::avcodec::{AVCodec, AVCodecContext, AVCodecParameters, AVPacket};
 use rsmpeg::avformat::AVFormatContextInput;
 use rsmpeg::avutil::{AVChannelLayout, AVFrame, AVHWDeviceContext};
 use rsmpeg::error::RsmpegError;
 use rsmpeg::ffi;
 use rsmpeg::swresample::SwrContext;
 use rsmpeg::swscale::SwsContext;
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-/// Bounded packet queue sizes: keeps memory bounded while avoiding stream starvation.
-const VIDEO_PKT_CAP: usize = 256;
-const AUDIO_PKT_CAP: usize = 512;
-/// Decoded video frame queue capacity (each 1080p frame ~3 MB; 8 frames ~24 MB).
-pub const VIDEO_FRAME_CAP: usize = 8;
+const VIDEO_PKT_CAP: usize = 128;
+const AUDIO_PKT_CAP: usize = 256;
+/// Byte budget for demuxer packet overflow buffers (24 MB total across 4K/8K bursts).
+const MAX_OVERFLOW_BYTES: usize = 24 * 1024 * 1024;
+/// Decoded video frame queue capacity.
+pub const VIDEO_FRAME_CAP: usize = 6;
+
+/// Reusable plane buffer pool for software-decoded frames.
+#[derive(Clone, Default)]
+pub struct FramePool {
+    bufs: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl FramePool {
+    pub fn take(&self, len: usize) -> Vec<u8> {
+        if let Ok(mut g) = self.bufs.lock() {
+            if let Some(pos) = g
+                .iter()
+                .position(|b| b.capacity() >= len && b.capacity() <= len + len / 4 + 4096)
+            {
+                let mut v = g.swap_remove(pos);
+                v.clear();
+                return v;
+            }
+        }
+        Vec::with_capacity(len)
+    }
+
+    pub fn recycle(&self, frame: VideoFrame) {
+        if frame.planes.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.bufs.lock() {
+            for p in frame.planes {
+                if g.len() < 24 && p.data.capacity() > 0 {
+                    g.push(p.data);
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum DemuxCmd {
     Seek { target: f64, serial: u64 },
-    /// Decode `n` frames while paused and stop.
     StepForward { serial: u64 },
-    /// Seek back and silently decode up to the frame right before `target_pts`.
     StepBackward { target_pts: f64, serial: u64 },
     Quit,
 }
@@ -51,9 +90,19 @@ enum DecPacket {
     Eof { serial: u64 },
 }
 
+impl DecPacket {
+    fn byte_len(&self) -> usize {
+        match self {
+            DecPacket::Packet { pkt, .. } => pkt.size.max(0) as usize,
+            _ => 0,
+        }
+    }
+}
+
 pub struct MediaSession {
     cmd_tx: Sender<DemuxCmd>,
     pub video_rx: Receiver<VideoMsg>,
+    pub pool: FramePool,
     pub serial: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -63,7 +112,8 @@ impl MediaSession {
     pub fn open(
         path: &Path,
         hwdec: bool,
-        audio_out: Option<(u32, u16, Sender<AudioMsg>)>,
+        dxgi_adapter: Option<u32>,
+        audio_out: Option<(u32, u16, Arc<AudioRing>)>,
         subs: SharedSubs,
         info_out: SharedMediaInfo,
         serial: Arc<AtomicU64>,
@@ -133,7 +183,6 @@ impl MediaSession {
             streams_info.push(StreamInfo { index: idx, kind, codec, language: lang, title });
         }
 
-        // Chapters.
         let mut chapters = Vec::new();
         unsafe {
             let raw = fmt.as_ptr();
@@ -175,8 +224,7 @@ impl MediaSession {
             };
         }
 
-        // Open video & audio decoders before spawning threads so errors surface immediately.
-        let (v_dec_ctx, v_tb, v_sar) = if let Some(vi) = v_idx {
+        let (v_dec_ctx, v_codecpar, v_tb, v_sar) = if let Some(vi) = v_idx {
             let st = &fmt.streams()[vi];
             let par = st.codecpar();
             let sar = if par.sample_aspect_ratio.num > 0 && par.sample_aspect_ratio.den > 0 {
@@ -184,9 +232,11 @@ impl MediaSession {
             } else {
                 1.0
             };
-            (Some(open_video_decoder(&par, hwdec)?), rational_to_f64(st.time_base), sar)
+            let (ctx, is_hw) = open_video_decoder(&par, hwdec, dxgi_adapter)?;
+            let saved_par = ctx.extract_codecpar();
+            (Some((ctx, is_hw)), Some(saved_par), rational_to_f64(st.time_base), sar)
         } else {
-            (None, 0.0, 1.0)
+            (None, None, 0.0, 1.0)
         };
 
         let (a_dec_ctx, a_tb) = if let (Some(ai), Some(_)) = (a_idx, &audio_out) {
@@ -207,17 +257,21 @@ impl MediaSession {
         let (v_pkt_tx, v_pkt_rx) = crossbeam_channel::bounded::<DecPacket>(VIDEO_PKT_CAP);
         let (a_pkt_tx, a_pkt_rx) = crossbeam_channel::bounded::<DecPacket>(AUDIO_PKT_CAP);
         let (video_tx, video_rx) = crossbeam_channel::bounded::<VideoMsg>(VIDEO_FRAME_CAP);
+        let pool = FramePool::default();
         let quit = Arc::new(AtomicBool::new(false));
         let mut threads = Vec::new();
 
-        if let Some((mut ctx, is_hw)) = v_dec_ctx {
+        if let (Some((ctx, is_hw)), Some(saved_par)) = (v_dec_ctx, v_codecpar) {
             let q = quit.clone();
             let ser = serial.clone();
+            let p = pool.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name("video-dec".into())
                     .spawn(move || {
-                        video_decode_loop(v_pkt_rx, video_tx, &mut ctx, is_hw, v_tb, v_sar, ser, q);
+                        video_decode_loop(
+                            v_pkt_rx, video_tx, ctx, saved_par, is_hw, v_tb, v_sar, ser, p, q,
+                        );
                     })?,
             );
         } else {
@@ -225,14 +279,14 @@ impl MediaSession {
             drop(video_tx);
         }
 
-        if let (Some(mut ctx), Some((rate, channels, audio_tx))) = (a_dec_ctx, audio_out) {
+        if let (Some(mut ctx), Some((rate, channels, ring))) = (a_dec_ctx, audio_out) {
             let q = quit.clone();
             let ser = serial.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name("audio-dec".into())
                     .spawn(move || {
-                        audio_decode_loop(a_pkt_rx, audio_tx, &mut ctx, a_tb, rate, channels, ser, q);
+                        audio_decode_loop(a_pkt_rx, ring, &mut ctx, a_tb, rate, channels, ser, q);
                     })?,
             );
         } else {
@@ -246,21 +300,12 @@ impl MediaSession {
                 .name("demux".into())
                 .spawn(move || {
                     demux_loop(
-                        fmt,
-                        v_idx,
-                        a_idx,
-                        sub_codecs,
-                        subs,
-                        cmd_rx,
-                        v_pkt_tx,
-                        a_pkt_tx,
-                        ser,
-                        q,
+                        fmt, v_idx, a_idx, sub_codecs, subs, cmd_rx, v_pkt_tx, a_pkt_tx, ser, q,
                     );
                 })?,
         );
 
-        Ok(Self { cmd_tx, video_rx, serial, quit, threads })
+        Ok(Self { cmd_tx, video_rx, pool, serial, quit, threads })
     }
 
     pub fn seek(&self, target: f64) -> u64 {
@@ -276,7 +321,9 @@ impl MediaSession {
 
     pub fn step_backward(&self, target_pts: f64) -> u64 {
         let s = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.cmd_tx.send(DemuxCmd::StepBackward { target_pts: target_pts.max(0.0), serial: s });
+        let _ = self
+            .cmd_tx
+            .send(DemuxCmd::StepBackward { target_pts: target_pts.max(0.0), serial: s });
         s
     }
 
@@ -300,10 +347,7 @@ impl Drop for MediaSession {
 }
 
 fn find_best(fmt: &mut AVFormatContextInput, kind: ffi::AVMediaType) -> Option<usize> {
-    fmt.find_best_stream(kind)
-        .ok()
-        .flatten()
-        .map(|(idx, _)| idx)
+    fmt.find_best_stream(kind).ok().flatten().map(|(idx, _)| idx)
 }
 
 fn rational_to_f64(r: ffi::AVRational) -> f64 {
@@ -327,12 +371,19 @@ unsafe fn c_dict_get(dict: *mut ffi::AVDictionary, key: &str) -> Option<String> 
 fn open_video_decoder(
     par: &rsmpeg::avcodec::AVCodecParametersRef<'_>,
     want_hw: bool,
+    dxgi_adapter: Option<u32>,
 ) -> Result<(AVCodecContext, bool)> {
     let codec = AVCodec::find_decoder(par.codec_id)
         .ok_or_else(|| anyhow!("unsupported video codec id {}", par.codec_id))?;
 
     if want_hw {
-        if let Ok(hw) = AVHWDeviceContext::create(ffi::AV_HWDEVICE_TYPE_D3D11VA, None, None, 0) {
+        let dev_str = dxgi_adapter.and_then(|i| CString::new(i.to_string()).ok());
+        if let Ok(hw) = AVHWDeviceContext::create(
+            ffi::AV_HWDEVICE_TYPE_D3D11VA,
+            dev_str.as_deref(),
+            None,
+            0,
+        ) {
             let mut ctx = AVCodecContext::new(&codec);
             ctx.apply_codecpar(par)?;
             unsafe {
@@ -341,21 +392,34 @@ fn open_video_decoder(
                 (*raw).thread_count = 1;
             }
             if ctx.open(None).is_ok() {
-                log::info!("video decoder: {} (D3D11VA)", codec.name().to_string_lossy());
+                log::info!(
+                    "video decoder: {} (D3D11VA adapter {:?})",
+                    codec.name().to_string_lossy(),
+                    dxgi_adapter
+                );
                 return Ok((ctx, true));
             }
-            log::warn!("D3D11VA open failed for {}, falling back to software", codec.name().to_string_lossy());
+            log::warn!(
+                "D3D11VA open failed for {}, falling back to software",
+                codec.name().to_string_lossy()
+            );
         }
     }
 
+    open_sw_video_decoder(par).map(|c| (c, false))
+}
+
+fn open_sw_video_decoder(par: &rsmpeg::avcodec::AVCodecParameters) -> Result<AVCodecContext> {
+    let codec = AVCodec::find_decoder(par.codec_id)
+        .ok_or_else(|| anyhow!("unsupported video codec id {}", par.codec_id))?;
     let mut ctx = AVCodecContext::new(&codec);
     ctx.apply_codecpar(par)?;
     unsafe {
         (*ctx.as_mut_ptr()).thread_count = 0; // auto multi-thread
     }
     ctx.open(None).context("open software video decoder")?;
-    log::info!("video decoder: {} (software)", codec.name().to_string_lossy());
-    Ok((ctx, false))
+    log::info!("video decoder: {} (software multi-thread)", codec.name().to_string_lossy());
+    Ok(ctx)
 }
 
 fn open_audio_decoder(par: &rsmpeg::avcodec::AVCodecParametersRef<'_>) -> Result<AVCodecContext> {
@@ -382,27 +446,54 @@ fn demux_loop(
     quit: Arc<AtomicBool>,
 ) {
     let mut eof_sent_for: Option<u64> = None;
-    let mut v_overflow: std::collections::VecDeque<DecPacket> = Default::default();
-    let mut a_overflow: std::collections::VecDeque<DecPacket> = Default::default();
+    let mut v_overflow: VecDeque<DecPacket> = VecDeque::new();
+    let mut a_overflow: VecDeque<DecPacket> = VecDeque::new();
+    let mut overflow_bytes: usize = 0;
 
     while !quit.load(Ordering::Acquire) {
-        // Flush overflow packets into bounded channels without blocking the other stream.
         while let Some(pkt) = v_overflow.pop_front() {
-            if let Err(crossbeam_channel::TrySendError::Full(p)) = v_pkt_tx.try_send(pkt) {
-                v_overflow.push_front(p);
-                break;
+            let b = pkt.byte_len();
+            match v_pkt_tx.try_send(pkt) {
+                Ok(()) => overflow_bytes = overflow_bytes.saturating_sub(b),
+                Err(crossbeam_channel::TrySendError::Full(p)) => {
+                    v_overflow.push_front(p);
+                    break;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    overflow_bytes = overflow_bytes.saturating_sub(b);
+                    break;
+                }
             }
         }
         while let Some(pkt) = a_overflow.pop_front() {
-            if let Err(crossbeam_channel::TrySendError::Full(p)) = a_pkt_tx.try_send(pkt) {
-                a_overflow.push_front(p);
-                break;
+            let b = pkt.byte_len();
+            match a_pkt_tx.try_send(pkt) {
+                Ok(()) => overflow_bytes = overflow_bytes.saturating_sub(b),
+                Err(crossbeam_channel::TrySendError::Full(p)) => {
+                    a_overflow.push_front(p);
+                    break;
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    overflow_bytes = overflow_bytes.saturating_sub(b);
+                    break;
+                }
             }
         }
 
-        // Process pending commands without blocking unless we are at EOF.
+        let v_full = v_idx.is_some() && !v_overflow.is_empty();
+        let a_full = a_idx.is_some() && !a_overflow.is_empty();
+        let any_starving = (v_idx.is_some() && v_pkt_tx.is_empty() && v_overflow.is_empty())
+            || (a_idx.is_some() && a_pkt_tx.is_empty() && a_overflow.is_empty());
+        let hard_cap = overflow_bytes >= MAX_OVERFLOW_BYTES * 2;
+        let throttled = hard_cap
+            || (v_full && a_full)
+            || (!any_starving && (overflow_bytes >= MAX_OVERFLOW_BYTES || v_full || a_full));
+
+        // Wait on cmd_rx directly when at EOF or throttled so Seek wakes with 0 ms latency.
         let cmd = if eof_sent_for.is_some() && v_overflow.is_empty() && a_overflow.is_empty() {
             cmd_rx.recv().ok()
+        } else if throttled || eof_sent_for.is_some() {
+            cmd_rx.recv_timeout(Duration::from_millis(2)).ok()
         } else {
             cmd_rx.try_recv().ok()
         };
@@ -413,25 +504,26 @@ fn demux_loop(
                 DemuxCmd::Seek { target, serial: s } => {
                     v_overflow.clear();
                     a_overflow.clear();
+                    overflow_bytes = 0;
                     let ts = (target * ffi::AV_TIME_BASE as f64) as i64;
                     if let Err(e) = fmt.seek(-1, ts, ffi::AVSEEK_FLAG_BACKWARD as i32) {
                         log::warn!("seek failed: {e}");
                     }
+                    let silent = if target > 0.25 { Some(target) } else { None };
                     if v_idx.is_some() {
-                        let _ = v_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: None });
+                        let _ = v_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: silent });
                     }
                     if a_idx.is_some() {
-                        let _ = a_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: None });
+                        let _ = a_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: silent });
                     }
                     eof_sent_for = None;
                     continue;
                 }
-                DemuxCmd::StepForward { serial: s } => {
-                    let _ = s;
-                }
+                DemuxCmd::StepForward { .. } => {}
                 DemuxCmd::StepBackward { target_pts, serial: s } => {
                     v_overflow.clear();
                     a_overflow.clear();
+                    overflow_bytes = 0;
                     let ts = (target_pts * ffi::AV_TIME_BASE as f64) as i64;
                     let _ = fmt.seek(-1, ts, ffi::AVSEEK_FLAG_BACKWARD as i32);
                     if v_idx.is_some() {
@@ -450,17 +542,7 @@ fn demux_loop(
         }
 
         let cur_serial = serial.load(Ordering::Acquire);
-        if eof_sent_for == Some(cur_serial) {
-            continue;
-        }
-
-        // Backpressure: pause reading only when both active queues are healthy or one overflow is large.
-        let v_full = v_idx.is_some() && !v_overflow.is_empty();
-        let a_full = a_idx.is_some() && !a_overflow.is_empty();
-        let any_starving = (v_idx.is_some() && v_pkt_tx.is_empty() && v_overflow.is_empty())
-            || (a_idx.is_some() && a_pkt_tx.is_empty() && a_overflow.is_empty());
-        if (v_full && a_full) || v_overflow.len() >= 1024 || a_overflow.len() >= 1024 || ((v_full || a_full) && !any_starving) {
-            std::thread::sleep(std::time::Duration::from_millis(4));
+        if eof_sent_for == Some(cur_serial) || throttled {
             continue;
         }
 
@@ -469,12 +551,16 @@ fn demux_loop(
                 let si = pkt.stream_index as usize;
                 if Some(si) == v_idx {
                     let msg = DecPacket::Packet { pkt, serial: cur_serial };
+                    let b = msg.byte_len();
                     if let Err(crossbeam_channel::TrySendError::Full(m)) = v_pkt_tx.try_send(msg) {
+                        overflow_bytes += b;
                         v_overflow.push_back(m);
                     }
                 } else if Some(si) == a_idx {
                     let msg = DecPacket::Packet { pkt, serial: cur_serial };
+                    let b = msg.byte_len();
                     if let Err(crossbeam_channel::TrySendError::Full(m)) = a_pkt_tx.try_send(msg) {
+                        overflow_bytes += b;
                         a_overflow.push_back(m);
                     }
                 } else if let Some((codec, tb)) = sub_codecs.get(&si) {
@@ -518,21 +604,24 @@ fn demux_loop(
 fn video_decode_loop(
     rx: Receiver<DecPacket>,
     tx: Sender<VideoMsg>,
-    ctx: &mut AVCodecContext,
-    is_hw: bool,
+    mut ctx: AVCodecContext,
+    saved_par: AVCodecParameters,
+    mut is_hw: bool,
     tb: f64,
     sar: f32,
     serial: Arc<AtomicU64>,
+    pool: FramePool,
     quit: Arc<AtomicBool>,
 ) {
-    let mut _cur_serial = serial.load(Ordering::Acquire);
     let mut silent_until: Option<f64> = None;
     let mut sws: Option<SwsContext> = None;
     let mut hw_tmp = AVFrame::new();
     let mut sw_tmp = AVFrame::new();
+    let mut zc_state: Option<D3d11ZeroCopy> = None;
+    let mut hw_failures: u32 = 0;
 
     while !quit.load(Ordering::Acquire) {
-        let item = match rx.recv_timeout(std::time::Duration::from_millis(30)) {
+        let item = match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(i) => i,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -540,8 +629,10 @@ fn video_decode_loop(
 
         match item {
             DecPacket::Flush { serial: s, silent_until: su } => {
+                if s < serial.load(Ordering::Acquire) {
+                    continue;
+                }
                 unsafe { ffi::avcodec_flush_buffers(ctx.as_mut_ptr()) };
-                _cur_serial = s;
                 silent_until = su;
             }
             DecPacket::Eof { serial: s } => {
@@ -549,8 +640,8 @@ fn video_decode_loop(
                     continue;
                 }
                 let _ = ctx.send_packet(None);
-                drain_video_frames(
-                    ctx,
+                let _ = drain_video_frames(
+                    &mut ctx,
                     &tx,
                     is_hw,
                     tb,
@@ -560,7 +651,9 @@ fn video_decode_loop(
                     &mut sws,
                     &mut hw_tmp,
                     &mut sw_tmp,
+                    &mut zc_state,
                     &serial,
+                    &pool,
                     &quit,
                 );
                 let _ = tx.send(VideoMsg::Eof(s));
@@ -569,14 +662,16 @@ fn video_decode_loop(
                 if s < serial.load(Ordering::Acquire) {
                     continue;
                 }
-                _cur_serial = s;
-                if let Err(e) = ctx.send_packet(Some(&pkt)) {
-                    if !matches!(e, RsmpegError::DecoderFullError) {
+                let send_err = match ctx.send_packet(Some(&pkt)) {
+                    Ok(()) => false,
+                    Err(RsmpegError::DecoderFullError) => false,
+                    Err(e) => {
                         log::debug!("video send_packet: {e}");
+                        true
                     }
-                }
-                drain_video_frames(
-                    ctx,
+                };
+                let xfer_failed = drain_video_frames(
+                    &mut ctx,
                     &tx,
                     is_hw,
                     tb,
@@ -586,14 +681,50 @@ fn video_decode_loop(
                     &mut sws,
                     &mut hw_tmp,
                     &mut sw_tmp,
+                    &mut zc_state,
                     &serial,
+                    &pool,
                     &quit,
                 );
+
+                // Mid-stream D3D11VA -> software multi-thread fallback on unsupported HW profile.
+                if is_hw && (send_err || xfer_failed) {
+                    hw_failures += 1;
+                    if hw_failures > 3 {
+                        log::warn!("D3D11VA failed mid-stream ({hw_failures} errors), switching to software decode");
+                        if let Ok(sw_ctx) = open_sw_video_decoder(&saved_par) {
+                            ctx = sw_ctx;
+                            is_hw = false;
+                            zc_state = None;
+                            hw_failures = 0;
+                            let _ = ctx.send_packet(Some(&pkt));
+                            let _ = drain_video_frames(
+                                &mut ctx,
+                                &tx,
+                                is_hw,
+                                tb,
+                                sar,
+                                s,
+                                &mut silent_until,
+                                &mut sws,
+                                &mut hw_tmp,
+                                &mut sw_tmp,
+                                &mut zc_state,
+                                &serial,
+                                &pool,
+                                &quit,
+                            );
+                        }
+                    }
+                } else if !send_err && !xfer_failed {
+                    hw_failures = 0;
+                }
             }
         }
     }
 }
 
+/// Returns `true` if a hardware frame failed both zero-copy and CPU transfer.
 #[allow(clippy::too_many_arguments)]
 fn drain_video_frames(
     ctx: &mut AVCodecContext,
@@ -606,12 +737,15 @@ fn drain_video_frames(
     sws: &mut Option<SwsContext>,
     hw_tmp: &mut AVFrame,
     sw_tmp: &mut AVFrame,
+    zc_state: &mut Option<D3d11ZeroCopy>,
     serial: &AtomicU64,
+    pool: &FramePool,
     quit: &AtomicBool,
-) {
+) -> bool {
+    let mut had_hw_error = false;
     loop {
         if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
-            return;
+            return had_hw_error;
         }
         let frame = match ctx.receive_frame() {
             Ok(f) => f,
@@ -632,9 +766,37 @@ fn drain_video_frames(
             *silent_until = None;
         }
 
-        // Transfer D3D11VA surface to CPU staging frame if needed.
-        let src: &AVFrame = if frame.format == ffi::AV_PIX_FMT_D3D11 {
+        let color = frame_color_info(&frame);
+
+        // Fast path: True Zero-Copy D3D11VA -> DX12 shared plane textures (zero PCIe/CPU copy).
+        if frame.format == ffi::AV_PIX_FMT_D3D11 {
+            let w = frame.width.max(0) as u32;
+            let h = frame.height.max(0) as u32;
+            let sub_idx = frame.data[1] as usize as u32;
+            if let Some((layout, gpu_planes)) =
+                unsafe { D3d11ZeroCopy::process(zc_state, frame.data[0], sub_idx, w, h) }
+            {
+                let vf = VideoFrame {
+                    serial: cur_serial,
+                    pts,
+                    duration,
+                    width: w,
+                    height: h,
+                    layout,
+                    color,
+                    planes: Vec::new(),
+                    gpu_planes: Some(gpu_planes),
+                    hw_decoded: true,
+                    sample_aspect: sar,
+                };
+                if !send_video_frame(tx, vf, cur_serial, serial, quit) {
+                    return had_hw_error;
+                }
+                continue;
+            }
+            // Fallback: staging transfer to CPU RAM if shared-handle interop is unavailable.
             if hw_tmp.hwframe_transfer_data(&frame).is_err() {
+                had_hw_error = true;
                 continue;
             }
             hw_tmp.set_pts(frame.pts);
@@ -645,26 +807,64 @@ fn drain_video_frames(
                 (*p).color_trc = frame.color_trc;
                 (*p).color_primaries = frame.color_primaries;
             }
-            hw_tmp
-        } else {
-            &frame
-        };
-
-        let vf = match extract_video_frame(src, pts, duration, cur_serial, is_hw, sar, sws, sw_tmp) {
-            Some(v) => v,
-            None => continue,
-        };
-        let mut msg = VideoMsg::Frame(vf);
-        loop {
-            if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
-                return;
+            if let Some(vf) = extract_video_frame(
+                hw_tmp, pts, duration, cur_serial, is_hw, sar, color, sws, sw_tmp, pool,
+            ) {
+                if !send_video_frame(tx, vf, cur_serial, serial, quit) {
+                    return had_hw_error;
+                }
             }
-            match tx.send_timeout(msg, std::time::Duration::from_millis(15)) {
-                Ok(()) => break,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return,
+            continue;
+        }
+
+        if let Some(vf) = extract_video_frame(
+            &frame, pts, duration, cur_serial, is_hw, sar, color, sws, sw_tmp, pool,
+        ) {
+            if !send_video_frame(tx, vf, cur_serial, serial, quit) {
+                return had_hw_error;
             }
         }
+    }
+    had_hw_error
+}
+
+fn send_video_frame(
+    tx: &Sender<VideoMsg>,
+    vf: VideoFrame,
+    cur_serial: u64,
+    serial: &AtomicU64,
+    quit: &AtomicBool,
+) -> bool {
+    let mut msg = VideoMsg::Frame(vf);
+    loop {
+        if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.send_timeout(msg, Duration::from_millis(15)) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
+            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+fn frame_color_info(src: &AVFrame) -> ColorInfo {
+    ColorInfo {
+        matrix: match src.colorspace {
+            ffi::AVCOL_SPC_BT470BG | ffi::AVCOL_SPC_SMPTE170M | ffi::AVCOL_SPC_SMPTE240M => {
+                ColorMatrix::Bt601
+            }
+            ffi::AVCOL_SPC_BT2020_NCL | ffi::AVCOL_SPC_BT2020_CL => ColorMatrix::Bt2020,
+            _ => ColorMatrix::Bt709,
+        },
+        full_range: src.color_range == ffi::AVCOL_RANGE_JPEG
+            || src.format == ffi::AV_PIX_FMT_YUVJ420P,
+        transfer: match src.color_trc {
+            ffi::AVCOL_TRC_SMPTE2084 => Transfer::Pq,
+            ffi::AVCOL_TRC_ARIB_STD_B67 => Transfer::Hlg,
+            _ => Transfer::Sdr,
+        },
+        bt2020_primaries: src.color_primaries == ffi::AVCOL_PRI_BT2020,
     }
 }
 
@@ -676,8 +876,10 @@ fn extract_video_frame(
     serial: u64,
     hw_decoded: bool,
     sar: f32,
+    color: ColorInfo,
     sws: &mut Option<SwsContext>,
     sw_tmp: &mut AVFrame,
+    pool: &FramePool,
 ) -> Option<VideoFrame> {
     let w = src.width.max(0) as u32;
     let h = src.height.max(0) as u32;
@@ -743,7 +945,7 @@ fn extract_video_frame(
             return None;
         }
         let total = row_bytes * ph as usize;
-        let mut data = Vec::with_capacity(total);
+        let mut data = pool.take(total);
         unsafe {
             if stride == row_bytes {
                 std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), total);
@@ -761,22 +963,6 @@ fn extract_video_frame(
         planes.push(Plane { data, stride: row_bytes, width: pw, height: ph });
     }
 
-    let color = ColorInfo {
-        matrix: match src.colorspace {
-            ffi::AVCOL_SPC_BT470BG | ffi::AVCOL_SPC_SMPTE170M | ffi::AVCOL_SPC_SMPTE240M => ColorMatrix::Bt601,
-            ffi::AVCOL_SPC_BT2020_NCL | ffi::AVCOL_SPC_BT2020_CL => ColorMatrix::Bt2020,
-            _ => ColorMatrix::Bt709,
-        },
-        full_range: src.color_range == ffi::AVCOL_RANGE_JPEG
-            || src.format == ffi::AV_PIX_FMT_YUVJ420P,
-        transfer: match src.color_trc {
-            ffi::AVCOL_TRC_SMPTE2084 => Transfer::Pq,
-            ffi::AVCOL_TRC_ARIB_STD_B67 => Transfer::Hlg,
-            _ => Transfer::Sdr,
-        },
-        bt2020_primaries: src.color_primaries == ffi::AVCOL_PRI_BT2020,
-    };
-
     Some(VideoFrame {
         serial,
         pts,
@@ -786,6 +972,7 @@ fn extract_video_frame(
         layout,
         color,
         planes,
+        gpu_planes: None,
         hw_decoded,
         sample_aspect: sar,
     })
@@ -794,7 +981,7 @@ fn extract_video_frame(
 #[allow(clippy::too_many_arguments)]
 fn audio_decode_loop(
     rx: Receiver<DecPacket>,
-    tx: Sender<AudioMsg>,
+    ring: Arc<AudioRing>,
     ctx: &mut AVCodecContext,
     tb: f64,
     out_rate: u32,
@@ -802,37 +989,66 @@ fn audio_decode_loop(
     serial: Arc<AtomicU64>,
     quit: Arc<AtomicBool>,
 ) {
-    let mut _cur_serial = serial.load(Ordering::Acquire);
     let out_layout = AVChannelLayout::from_nb_channels(out_channels as i32);
     let mut swr: Option<SwrContext> = None;
+    let mut out_frame = AVFrame::new();
+    let mut silent_until: Option<f64> = None;
 
     while !quit.load(Ordering::Acquire) {
-        let item = match rx.recv_timeout(std::time::Duration::from_millis(30)) {
+        let item = match rx.recv_timeout(Duration::from_millis(30)) {
             Ok(i) => i,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
         };
         match item {
-            DecPacket::Flush { serial: s, .. } => {
+            DecPacket::Flush { serial: s, silent_until: su } => {
+                if s < serial.load(Ordering::Acquire) {
+                    continue;
+                }
                 unsafe { ffi::avcodec_flush_buffers(ctx.as_mut_ptr()) };
                 swr = None;
-                _cur_serial = s;
+                silent_until = su;
             }
             DecPacket::Eof { serial: s } => {
                 if s < serial.load(Ordering::Acquire) {
                     continue;
                 }
                 let _ = ctx.send_packet(None);
-                drain_audio_frames(ctx, &tx, &mut swr, &out_layout, out_rate, out_channels, tb, s, &serial, &quit);
-                let _ = tx.send(AudioMsg::Eof(s));
+                drain_audio_frames(
+                    ctx,
+                    &ring,
+                    &mut swr,
+                    &mut out_frame,
+                    &out_layout,
+                    out_rate,
+                    out_channels,
+                    tb,
+                    s,
+                    &mut silent_until,
+                    &serial,
+                    &quit,
+                );
+                ring.mark_eof(s);
             }
             DecPacket::Packet { pkt, serial: s } => {
                 if s < serial.load(Ordering::Acquire) {
                     continue;
                 }
-                _cur_serial = s;
                 let _ = ctx.send_packet(Some(&pkt));
-                drain_audio_frames(ctx, &tx, &mut swr, &out_layout, out_rate, out_channels, tb, s, &serial, &quit);
+                drain_audio_frames(
+                    ctx,
+                    &ring,
+                    &mut swr,
+                    &mut out_frame,
+                    &out_layout,
+                    out_rate,
+                    out_channels,
+                    tb,
+                    s,
+                    &mut silent_until,
+                    &serial,
+                    &quit,
+                );
             }
         }
     }
@@ -841,13 +1057,15 @@ fn audio_decode_loop(
 #[allow(clippy::too_many_arguments)]
 fn drain_audio_frames(
     ctx: &mut AVCodecContext,
-    tx: &Sender<AudioMsg>,
+    ring: &AudioRing,
     swr: &mut Option<SwrContext>,
+    out_frame: &mut AVFrame,
     out_layout: &AVChannelLayout,
     out_rate: u32,
     out_channels: u16,
     tb: f64,
     cur_serial: u64,
+    silent_until: &mut Option<f64>,
     serial: &AtomicU64,
     quit: &AtomicBool,
 ) {
@@ -865,6 +1083,17 @@ fn drain_audio_frames(
             frame.best_effort_timestamp
         };
         let pts = if pts_raw != ffi::AV_NOPTS_VALUE { pts_raw as f64 * tb } else { 0.0 };
+        if let Some(target) = *silent_until {
+            let dur = if frame.nb_samples > 0 && frame.sample_rate > 0 {
+                frame.nb_samples as f64 / frame.sample_rate as f64
+            } else {
+                0.02
+            };
+            if pts + dur < target - 0.02 {
+                continue;
+            }
+            *silent_until = None;
+        }
 
         if swr.is_none() {
             let in_layout = frame.ch_layout();
@@ -883,30 +1112,31 @@ fn drain_audio_frames(
         }
         let Some(swr_ctx) = swr.as_mut() else { continue };
 
-        let mut out_frame = AVFrame::new();
+        unsafe { ffi::av_frame_unref(out_frame.as_mut_ptr()) };
         out_frame.set_ch_layout(**out_layout);
         out_frame.set_format(ffi::AV_SAMPLE_FMT_FLT);
         out_frame.set_sample_rate(out_rate as i32);
-        if swr_ctx.convert_frame(Some(&frame), &mut out_frame).is_err() {
+        if swr_ctx.convert_frame(Some(&frame), out_frame).is_err() {
             continue;
         }
         let nb = out_frame.nb_samples.max(0) as usize;
         if nb == 0 || out_frame.data[0].is_null() {
             continue;
         }
-        let total = nb * out_channels as usize;
-        let samples = unsafe {
-            std::slice::from_raw_parts(out_frame.data[0] as *const f32, total).to_vec()
-        };
-        let mut msg = AudioMsg::Chunk(AudioChunk { serial: cur_serial, pts, samples });
-        loop {
+        let ch = out_channels as usize;
+        let total = nb * ch;
+        let samples = unsafe { std::slice::from_raw_parts(out_frame.data[0] as *const f32, total) };
+
+        let mut offset = 0usize;
+        while offset < total {
             if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
                 return;
             }
-            match tx.send_timeout(msg, std::time::Duration::from_millis(15)) {
-                Ok(()) => break,
-                Err(crossbeam_channel::SendTimeoutError::Timeout(m)) => msg = m,
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return,
+            let sub_pts = pts + (offset / ch) as f64 / out_rate as f64;
+            match ring.push(cur_serial, sub_pts, &samples[offset..]) {
+                Some(0) => std::thread::sleep(Duration::from_millis(4)),
+                Some(n) => offset += n,
+                None => return,
             }
         }
     }

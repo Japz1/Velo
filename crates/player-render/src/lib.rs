@@ -1,15 +1,17 @@
-//! GPU renderer: wgpu on DirectX 12, multi-pass WGSL pipeline.
-//!
-//! Pass 1 `yuv_to_rgb`   : YUV planes -> linear RGB (Rgba16Float, video size)
-//! Pass 2 `color_grade`  : brightness/contrast/saturation/gamma/3D LUT
-//! Pass 3 `upscale_cas`  : rotate/flip, Lanczos/CAS scaling, HDR passthrough
-//!                         or tone-mapping, into the swapchain viewport.
+//! GPU renderer: wgpu on DirectX 12, multi-pass WGSL pipeline with
+//! zero-copy D3D11 shared-handle import, lazy color-grading pass/VRAM
+//! allocation, and an SDR perceptual fast-path.
 
 pub mod lut;
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use player_core::{ColorMatrix, PixelLayout, Transfer, Transform, VideoFrame};
+use player_core::{
+    ColorInfo, ColorMatrix, GpuSharedPlanes, PixelLayout, Transfer, Transform, VideoFrame,
+};
+use windows::Win32::Foundation::{HANDLE, LUID};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, ID3D12Resource};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
 const COLOR_LIB: &str = include_str!("../../../shaders/hdr_tonemap.wgsl");
 const YUV_SRC: &str = include_str!("../../../shaders/yuv_to_rgb.wgsl");
@@ -66,7 +68,6 @@ impl ToneMap {
     }
 }
 
-/// User-adjustable picture settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PictureSettings {
     pub scaler: Scaler,
@@ -99,7 +100,7 @@ impl Default for PictureSettings {
 }
 
 impl PictureSettings {
-    fn grade_is_identity(&self) -> bool {
+    pub fn grade_is_identity(&self) -> bool {
         self.brightness.abs() < 1e-4
             && (self.contrast - 1.0).abs() < 1e-4
             && (self.saturation - 1.0).abs() < 1e-4
@@ -146,8 +147,20 @@ struct OutParams {
     content_hdr: u32,
     white: f32,
     sdr_white: f32,
-    _pad: [f32; 3],
+    srgb_fast: u32,
+    _pad: [f32; 2],
 }
+
+/// Lazily allocated color-grading target (`view_b` + bind groups).
+/// Omitted during normal playback, saving ~66 MB VRAM on 4K video.
+struct GradeTargets {
+    grade_bg: wgpu::BindGroup,
+    out_bg_b: wgpu::BindGroup,
+    view_b: wgpu::TextureView,
+}
+
+/// One-shot guard so zero-copy import failures are reported once, not per frame.
+static ZC_IMPORT_WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct VideoTargets {
     width: u32,
@@ -155,11 +168,23 @@ struct VideoTargets {
     layout: PixelLayout,
     planes: Vec<wgpu::Texture>,
     yuv_bg: wgpu::BindGroup,
-    grade_bg: wgpu::BindGroup,
     out_bg_a: wgpu::BindGroup,
-    out_bg_b: wgpu::BindGroup,
     view_a: wgpu::TextureView,
-    view_b: wgpu::TextureView,
+    grade: Option<GradeTargets>,
+}
+
+struct ZeroCopySlot {
+    _tex_y: wgpu::Texture,
+    _tex_uv: wgpu::Texture,
+    yuv_bg: wgpu::BindGroup,
+}
+
+struct ZeroCopyImport {
+    generation: u64,
+    fence: ID3D12Fence,
+    slots: Vec<Option<ZeroCopySlot>>,
+    active_slot: Option<usize>,
+    _owner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
 }
 
 pub struct Renderer {
@@ -168,29 +193,34 @@ pub struct Renderer {
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
     pub adapter_info: wgpu::AdapterInfo,
+    pub dxgi_adapter_index: Option<u32>,
     pub hdr_output: bool,
+    pub supports_hdr_swapchain: bool,
+    sdr_format: wgpu::TextureFormat,
     pub supports_16bit: bool,
     pub settings: PictureSettings,
     yuv_pipeline: wgpu::RenderPipeline,
-    grade_pipeline: wgpu::RenderPipeline,
+    /// Lazily compiled on first color grade / 3D LUT activation (faster cold start).
+    grade_pipeline: Option<wgpu::RenderPipeline>,
     out_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     yuv_ub: wgpu::Buffer,
     grade_ub: wgpu::Buffer,
     out_ub: wgpu::Buffer,
-    lut_view: wgpu::TextureView,
+    lut_view: Option<wgpu::TextureView>,
     lut_size: u32,
     lut_enabled: bool,
     targets: Option<VideoTargets>,
-    frame_color: player_core::ColorInfo,
+    zc_import: Option<ZeroCopyImport>,
+    frame_color: ColorInfo,
+    frame_layout: PixelLayout,
     frame_aspect: f32,
+    last_srgb_fast: bool,
     dirty: bool,
     last_settings: Option<PictureSettings>,
 }
 
 impl Renderer {
-    /// Create the DX12 device and swapchain. `want_hdr` selects an
-    /// Rgba16Float (scRGB) swapchain when the adapter supports it.
     pub async fn new(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width: u32,
@@ -211,7 +241,9 @@ impl Renderer {
             .await
             .context("no DX12 adapter")?;
         let adapter_info = adapter.get_info();
-        let supports_16bit = adapter.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let supports_16bit = adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         let mut features = wgpu::Features::empty();
         if supports_16bit {
             features |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
@@ -227,16 +259,21 @@ impl Renderer {
             .await
             .context("request device")?;
 
+        let dxgi_adapter_index = find_dxgi_adapter_index(&device);
+
         let caps = surface.get_capabilities(&adapter);
-        let hdr_output = want_hdr && caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+        let supports_hdr_swapchain = caps.formats.contains(&wgpu::TextureFormat::Rgba16Float);
+        let sdr_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+            .unwrap_or(caps.formats[0]);
+        let hdr_output = want_hdr && supports_hdr_swapchain;
         let format = if hdr_output {
             wgpu::TextureFormat::Rgba16Float
         } else {
-            caps.formats
-                .iter()
-                .copied()
-                .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
-                .unwrap_or(caps.formats[0])
+            sdr_format
         };
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox
@@ -255,47 +292,17 @@ impl Renderer {
         };
         surface.configure(&device, &config);
         log::info!(
-            "wgpu: {} ({:?}), swapchain {:?} {:?}, 16-bit norm: {supports_16bit}",
+            "wgpu: {} ({:?}, dxgi={:?}), swapchain {:?} {:?}, 16-bit norm: {supports_16bit}",
             adapter_info.name,
             adapter_info.backend,
+            dxgi_adapter_index,
             format,
             present_mode
         );
 
-        let make = |label: &str, src: &str, fmt: wgpu::TextureFormat| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(format!("{COLOR_LIB}\n{src}").into()),
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: None,
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: fmt,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-                cache: None,
-            })
-        };
-        let yuv_pipeline = make("yuv_to_rgb", YUV_SRC, INTERMEDIATE);
-        let grade_pipeline = make("color_grade", GRADE_SRC, INTERMEDIATE);
-        let out_pipeline = make("upscale_cas", OUT_SRC, format);
+        // Compile only the 2 active startup shaders; `color_grade` is compiled lazily on demand.
+        let yuv_pipeline = build_pipeline(&device, "yuv_to_rgb", YUV_SRC, INTERMEDIATE);
+        let out_pipeline = build_pipeline(&device, "upscale_cas", OUT_SRC, format);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("linear-clamp"),
@@ -319,37 +326,64 @@ impl Renderer {
         let grade_ub = ub("grade-params", std::mem::size_of::<GradeParams>());
         let out_ub = ub("out-params", std::mem::size_of::<OutParams>());
 
-        let r = Self {
-            lut_view: create_lut_texture(&device, &queue, &lut::Lut3d::identity(2)),
+        Ok(Self {
             device,
             queue,
             surface,
             config,
             adapter_info,
+            dxgi_adapter_index,
             hdr_output,
+            supports_hdr_swapchain,
+            sdr_format,
             supports_16bit,
             settings: PictureSettings::default(),
             yuv_pipeline,
-            grade_pipeline,
+            grade_pipeline: None,
             out_pipeline,
             sampler,
             yuv_ub,
             grade_ub,
             out_ub,
+            lut_view: None,
             lut_size: 2,
             lut_enabled: false,
             targets: None,
+            zc_import: None,
             frame_color: Default::default(),
+            frame_layout: PixelLayout::Nv12,
             frame_aspect: 16.0 / 9.0,
+            last_srgb_fast: false,
             dirty: false,
             last_settings: None,
-        };
-        r.write_grade_params();
-        Ok(r)
+        })
     }
 
     pub fn format(&self) -> wgpu::TextureFormat {
         self.config.format
+    }
+
+    pub fn set_hdr_output(&mut self, want_hdr: bool) -> bool {
+        let next_hdr = want_hdr && self.supports_hdr_swapchain;
+        if next_hdr == self.hdr_output {
+            return false;
+        }
+        self.hdr_output = next_hdr;
+        let fmt = if next_hdr {
+            wgpu::TextureFormat::Rgba16Float
+        } else {
+            self.sdr_format
+        };
+        self.config.format = fmt;
+        self.surface.configure(&self.device, &self.config);
+        self.out_pipeline = build_pipeline(&self.device, "upscale_cas", OUT_SRC, fmt);
+        if let Some(t) = &self.targets {
+            let (w, h, layout) = (t.width, t.height, t.layout);
+            self.targets = None;
+            self.ensure_targets(w, h, layout);
+        }
+        self.dirty = true;
+        true
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -371,23 +405,21 @@ impl Renderer {
 
     pub fn clear_video(&mut self) {
         self.targets = None;
+        self.zc_import = None;
     }
 
-    /// Load a `.cube` LUT, or disable the LUT with `None`.
     pub fn set_lut(&mut self, path: Option<&std::path::Path>) -> Result<()> {
         match path {
             None => self.lut_enabled = false,
             Some(p) => {
-                let src = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
+                let src =
+                    std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
                 let l = lut::parse_cube(&src)?;
-                self.lut_view = create_lut_texture(&self.device, &self.queue, &l);
+                self.lut_view = Some(create_lut_texture(&self.device, &self.queue, &l));
                 self.lut_size = l.size;
                 self.lut_enabled = true;
-                // Bind groups reference the old LUT view.
-                if let Some(t) = &self.targets {
-                    let (w, h, layout) = (t.width, t.height, t.layout);
-                    self.targets = None;
-                    self.ensure_targets(w, h, layout);
+                if let Some(t) = &mut self.targets {
+                    t.grade = None;
                 }
             }
         }
@@ -447,139 +479,373 @@ impl Renderer {
                 view_formats: &[],
             }));
         }
-        let views: Vec<wgpu::TextureView> = planes.iter().map(|t| t.create_view(&Default::default())).collect();
+        let views: Vec<wgpu::TextureView> =
+            planes.iter().map(|t| t.create_view(&Default::default())).collect();
         let v_view = if views.len() > 2 { &views[2] } else { &views[1] };
 
-        let inter = |label| {
-            dev.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
+        let view_a = dev
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("rgb-a"),
                 size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: INTERMEDIATE,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             })
-            .create_view(&Default::default())
-        };
-        let view_a = inter("rgb-a");
-        let view_b = inter("rgb-b");
+            .create_view(&Default::default());
 
         let yuv_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv-bg"),
             layout: &self.yuv_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&views[0]) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&views[1]) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(v_view) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: self.yuv_ub.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(v_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.yuv_ub.as_entire_binding(),
+                },
             ],
         });
-        let grade_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("grade-bg"),
-            layout: &self.grade_pipeline.get_bind_group_layout(0),
+        let out_bg_a = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("out-bg-a"),
+            layout: &self.out_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view_a) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.lut_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 3, resource: self.grade_ub.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.out_ub.as_entire_binding(),
+                },
             ],
         });
-        let out_bg = |view: &wgpu::TextureView| {
-            dev.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("out-bg"),
-                layout: &self.out_pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.out_ub.as_entire_binding() },
-                ],
-            })
-        };
-        let out_bg_a = out_bg(&view_a);
-        let out_bg_b = out_bg(&view_b);
         self.targets = Some(VideoTargets {
             width: w,
             height: h,
             layout,
             planes,
             yuv_bg,
-            grade_bg,
             out_bg_a,
-            out_bg_b,
             view_a,
-            view_b,
+            grade: None,
         });
     }
 
-    /// Upload a decoded frame into the plane textures.
-    pub fn upload(&mut self, f: &VideoFrame) {
-        self.ensure_targets(f.width, f.height, f.layout);
-        let Some(t) = &self.targets else { return };
-        let bpp = if f.layout.is_16bit() { 2 } else { 1 };
-        for (i, (plane, tex)) in f.planes.iter().zip(&t.planes).enumerate() {
-            let comps = if i == 1 && f.layout.plane_count() == 2 { 2 } else { 1 };
-            let size = tex.size();
-            let row = size.width as usize * comps * bpp;
-            if plane.stride < row || plane.data.len() < plane.stride * (size.height as usize - 1) + row {
-                log::warn!("plane {i} too small, skipping upload");
-                continue;
-            }
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
+    fn ensure_grade_targets(&mut self) {
+        if self.grade_pipeline.is_none() {
+            self.grade_pipeline =
+                Some(build_pipeline(&self.device, "color_grade", GRADE_SRC, INTERMEDIATE));
+        }
+        if self.lut_view.is_none() {
+            self.lut_view =
+                Some(create_lut_texture(&self.device, &self.queue, &lut::Lut3d::identity(2)));
+        }
+        let Some(t) = &mut self.targets else { return };
+        if t.grade.is_some() {
+            return;
+        }
+        let gp = self.grade_pipeline.as_ref().unwrap();
+        let lut_view = self.lut_view.as_ref().unwrap();
+        let view_b = self
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("rgb-b"),
+                size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: INTERMEDIATE,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let grade_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grade-bg"),
+            layout: &gp.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&t.view_a),
                 },
-                &plane.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(plane.stride as u32),
-                    rows_per_image: Some(size.height),
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(lut_view),
                 },
-                size,
-            );
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.grade_ub.as_entire_binding(),
+                },
+            ],
+        });
+        let out_bg_b = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("out-bg-b"),
+            layout: &self.out_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view_b),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.out_ub.as_entire_binding(),
+                },
+            ],
+        });
+        t.grade = Some(GradeTargets { grade_bg, out_bg_b, view_b });
+    }
+
+    fn import_zero_copy(&mut self, f: &VideoFrame, gp: &GpuSharedPlanes) -> bool {
+        let need_new_gen = self
+            .zc_import
+            .as_ref()
+            .map(|z| z.generation != gp.generation)
+            .unwrap_or(true);
+        if need_new_gen {
+            let fence: Option<ID3D12Fence> = unsafe {
+                self.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+                    let raw_dev = hal_dev?.raw_device();
+                    let mut f_out: Option<ID3D12Fence> = None;
+                    raw_dev
+                        .OpenSharedHandle(HANDLE(gp.fence_handle as *mut _), &mut f_out)
+                        .ok()?;
+                    f_out
+                })
+            };
+            let Some(fence) = fence else {
+                if !ZC_IMPORT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("zero-copy: OpenSharedHandle(fence) failed, using CPU staging fallback");
+                }
+                return false;
+            };
+            log::info!("zero-copy: imported D3D11 shared fence/textures (generation {})", gp.generation);
+            self.zc_import = Some(ZeroCopyImport {
+                generation: gp.generation,
+                fence,
+                slots: Vec::new(),
+                active_slot: None,
+                _owner: gp.owner.clone(),
+            });
         }
 
-        let c = f.color;
+        let y_fmt = self.plane_format(f.layout, 0);
+        let uv_fmt = self.plane_format(f.layout, 1);
+
+        let zc = self.zc_import.as_mut().unwrap();
+        if zc.slots.len() <= gp.slot {
+            zc.slots.resize_with(gp.slot + 1, || None);
+        }
+        if zc.slots[gp.slot].is_none() {
+            let opened: Option<(ID3D12Resource, ID3D12Resource)> = unsafe {
+                self.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+                    let raw_dev = hal_dev?.raw_device();
+                    let mut ry: Option<ID3D12Resource> = None;
+                    let mut ruv: Option<ID3D12Resource> = None;
+                    raw_dev.OpenSharedHandle(HANDLE(gp.y_handle as *mut _), &mut ry).ok()?;
+                    raw_dev.OpenSharedHandle(HANDLE(gp.uv_handle as *mut _), &mut ruv).ok()?;
+                    Some((ry?, ruv?))
+                })
+            };
+            let Some((res_y, res_uv)) = opened else {
+                if !ZC_IMPORT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("zero-copy: OpenSharedHandle(planar texture) failed, using CPU staging fallback");
+                }
+                return false;
+            };
+
+            let wrap = |res: ID3D12Resource, w: u32, h: u32, fmt: wgpu::TextureFormat| unsafe {
+                let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+                let hal_tex = wgpu::hal::dx12::Device::texture_from_raw(
+                    res,
+                    fmt,
+                    wgpu::TextureDimension::D2,
+                    size,
+                    1,
+                    1,
+                );
+                self.device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+                    hal_tex,
+                    &wgpu::TextureDescriptor {
+                        label: Some("zc-shared-plane"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: fmt,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                )
+            };
+
+            let tex_y = wrap(res_y, f.width, f.height, y_fmt);
+            let tex_uv = wrap(res_uv, f.width.div_ceil(2), f.height.div_ceil(2), uv_fmt);
+            let vy = tex_y.create_view(&Default::default());
+            let vuv = tex_uv.create_view(&Default::default());
+            let yuv_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("zc-yuv-bg"),
+                layout: &self.yuv_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&vy),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&vuv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&vuv),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.yuv_ub.as_entire_binding(),
+                    },
+                ],
+            });
+            zc.slots[gp.slot] = Some(ZeroCopySlot { _tex_y: tex_y, _tex_uv: tex_uv, yuv_bg });
+        }
+
+        // Enqueue GPU-side wait on D3D11's shared fence value (zero CPU blocking).
+        let fence_clone = zc.fence.clone();
+        let fence_val = gp.fence_value;
+        unsafe {
+            self.device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+                if let Some(d) = hal_dev {
+                    let _ = d.raw_queue().Wait(&fence_clone, fence_val);
+                }
+            });
+        }
+        zc.active_slot = Some(gp.slot);
+        true
+    }
+
+    pub fn upload(&mut self, f: &VideoFrame) {
+        self.ensure_targets(f.width, f.height, f.layout);
+
+        let used_zc = if let Some(gp) = &f.gpu_planes {
+            self.import_zero_copy(f, gp)
+        } else {
+            false
+        };
+
+        if !used_zc {
+            if let Some(zc) = &mut self.zc_import {
+                zc.active_slot = None;
+            }
+            let Some(t) = &self.targets else { return };
+            let bpp = if f.layout.is_16bit() { 2 } else { 1 };
+            for (i, (plane, tex)) in f.planes.iter().zip(&t.planes).enumerate() {
+                let comps = if i == 1 && f.layout.plane_count() == 2 { 2 } else { 1 };
+                let size = tex.size();
+                let row = size.width as usize * comps * bpp;
+                if plane.stride < row
+                    || plane.data.len() < plane.stride * (size.height as usize - 1) + row
+                {
+                    log::warn!("plane {i} too small, skipping upload");
+                    continue;
+                }
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &plane.data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(plane.stride as u32),
+                        rows_per_image: Some(size.height),
+                    },
+                    size,
+                );
+            }
+        }
+
+        self.frame_color = f.color;
+        self.frame_layout = f.layout;
+        self.frame_aspect = f.display_aspect();
+        self.write_yuv_params(self.last_srgb_fast);
+        self.dirty = true;
+    }
+
+    fn write_yuv_params(&self, srgb_fast: bool) {
+        let c = self.frame_color;
+        let layout = self.frame_layout;
         let (kr, kb) = match c.matrix {
             ColorMatrix::Bt601 => (0.299f32, 0.114f32),
             ColorMatrix::Bt709 => (0.2126, 0.0722),
             ColorMatrix::Bt2020 => (0.2627, 0.0593),
         };
         let kg = 1.0 - kr - kb;
-        let ten = f.layout.is_16bit();
+        let ten = layout.is_16bit();
         let (y_off, c_off, ys, cs) = match (c.full_range, ten) {
             (true, false) => (0.0, 128.0 / 255.0, 1.0, 1.0),
             (true, true) => (0.0, 512.0 / 1023.0, 1.0, 1.0),
             (false, false) => (16.0 / 255.0, 128.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0),
             (false, true) => (64.0 / 1023.0, 512.0 / 1023.0, 1023.0 / 876.0, 1023.0 / 896.0),
         };
+        let transfer = match c.transfer {
+            Transfer::Sdr if srgb_fast => 3,
+            Transfer::Sdr => 0,
+            Transfer::Pq => 1,
+            Transfer::Hlg => 2,
+        };
         let p = YuvParams {
             row0: [ys, 0.0, 2.0 * (1.0 - kr) * cs, 0.0],
-            row1: [ys, -2.0 * kb * (1.0 - kb) / kg * cs, -2.0 * kr * (1.0 - kr) / kg * cs, 0.0],
+            row1: [
+                ys,
+                -2.0 * kb * (1.0 - kb) / kg * cs,
+                -2.0 * kr * (1.0 - kr) / kg * cs,
+                0.0,
+            ],
             row2: [ys, 2.0 * (1.0 - kb) * cs, 0.0, 0.0],
             offset: [y_off, c_off, c_off, 0.0],
-            layout: (f.layout.plane_count() == 3) as u32,
-            transfer: match c.transfer {
-                Transfer::Sdr => 0,
-                Transfer::Pq => 1,
-                Transfer::Hlg => 2,
-            },
+            layout: (layout.plane_count() == 3) as u32,
+            transfer,
             bt2020: c.bt2020_primaries as u32,
-            bit_scale: if f.layout == PixelLayout::Yuv420p10 { 65535.0 / 1023.0 } else { 1.0 },
+            bit_scale: if layout == PixelLayout::Yuv420p10 { 65535.0 / 1023.0 } else { 1.0 },
             misc: [self.settings.sdr_white_nits, self.settings.peak_nits, 0.0, 0.0],
         };
         self.queue.write_buffer(&self.yuv_ub, 0, bytemuck::bytes_of(&p));
-        self.frame_color = c;
-        self.frame_aspect = f.display_aspect();
-        self.dirty = true;
     }
 
-    /// Display aspect of the current video after rotation.
     pub fn rotated_aspect(&self) -> f32 {
         if self.settings.transform.is_portrait_swap() {
             1.0 / self.frame_aspect
@@ -588,7 +854,6 @@ impl Renderer {
         }
     }
 
-    /// Letterboxed viewport (x, y, w, h) inside an area of the window.
     pub fn fit_rect(&self, area_w: f32, area_h: f32) -> (f32, f32, f32, f32) {
         let a = self.rotated_aspect().max(0.01);
         let (mut w, mut h) = (area_w, area_w / a);
@@ -614,8 +879,6 @@ impl Renderer {
         (m, [o[0], o[1], 0.0, 0.0])
     }
 
-    /// Encode the video passes. Clears the whole target with `clear` and
-    /// draws the video into `viewport` (x, y, w, h in physical pixels).
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -629,36 +892,82 @@ impl Renderer {
             self.dirty = true;
         }
         let use_grade = self.lut_enabled || !self.settings.grade_is_identity();
+        if use_grade {
+            self.ensure_grade_targets();
+        }
+
+        // Determine scaler & SDR fast-path (skips 2x sRGB<->Linear pow when SDR + bilinear + no grade).
+        let (scaler_code, srgb_fast) = if let Some(t) = &self.targets {
+            let s = &self.settings;
+            let (src_w, src_h) = if s.transform.is_portrait_swap() {
+                (t.height as f32, t.width as f32)
+            } else {
+                (t.width as f32, t.height as f32)
+            };
+            let upscaling = viewport.2 > src_w + 1.0 || viewport.3 > src_h + 1.0;
+            let code = match s.scaler {
+                Scaler::Bilinear => 0,
+                Scaler::Lanczos => if upscaling { 1 } else { 0 },
+                Scaler::Cas => 2,
+            };
+            let fast = !use_grade
+                && !self.hdr_output
+                && !self.frame_color.is_hdr()
+                && !self.frame_color.bt2020_primaries
+                && code == 0;
+            (code, fast)
+        } else {
+            (0, false)
+        };
+
+        if srgb_fast != self.last_srgb_fast {
+            self.last_srgb_fast = srgb_fast;
+            self.write_yuv_params(srgb_fast);
+            self.dirty = true;
+        }
 
         if let Some(t) = &self.targets {
             if self.dirty {
+                let zc_bg = self
+                    .zc_import
+                    .as_ref()
+                    .and_then(|z| z.active_slot.and_then(|i| z.slots.get(i)?.as_ref()))
+                    .map(|s| &s.yuv_bg);
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("yuv_to_rgb"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &t.view_a,
                             resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
                         })],
                         ..Default::default()
                     });
                     pass.set_pipeline(&self.yuv_pipeline);
-                    pass.set_bind_group(0, &t.yuv_bg, &[]);
+                    pass.set_bind_group(0, zc_bg.unwrap_or(&t.yuv_bg), &[]);
                     pass.draw(0..3, 0..1);
                 }
                 if use_grade {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("color_grade"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &t.view_b,
-                            resolve_target: None,
-                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                        })],
-                        ..Default::default()
-                    });
-                    pass.set_pipeline(&self.grade_pipeline);
-                    pass.set_bind_group(0, &t.grade_bg, &[]);
-                    pass.draw(0..3, 0..1);
+                    if let (Some(gp), Some(gt)) = (&self.grade_pipeline, &t.grade) {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("color_grade"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &gt.view_b,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        pass.set_pipeline(gp);
+                        pass.set_bind_group(0, &gt.grade_bg, &[]);
+                        pass.draw(0..3, 0..1);
+                    }
                 }
                 self.dirty = false;
             }
@@ -669,12 +978,8 @@ impl Renderer {
                 uv_m,
                 uv_o,
                 src_size: [t.width as f32, t.height as f32],
-                sharpness: if s.scaler == Scaler::Cas { s.sharpness.max(0.2) } else { s.sharpness },
-                scaler: match s.scaler {
-                    Scaler::Bilinear => 0,
-                    Scaler::Lanczos => 1,
-                    Scaler::Cas => 2,
-                },
+                sharpness: if s.scaler == Scaler::Cas { s.sharpness.max(0.05) } else { 0.0 },
+                scaler: scaler_code,
                 tonemap: match s.tonemap {
                     ToneMap::Clip => 0,
                     ToneMap::Aces => 1,
@@ -684,7 +989,8 @@ impl Renderer {
                 content_hdr: self.frame_color.is_hdr() as u32,
                 white: (s.peak_nits / s.sdr_white_nits).max(1.0),
                 sdr_white: s.sdr_white_nits,
-                _pad: [0.0; 3],
+                srgb_fast: srgb_fast as u32,
+                _pad: [0.0; 2],
             };
             self.queue.write_buffer(&self.out_ub, 0, bytemuck::bytes_of(&p));
         }
@@ -716,15 +1022,88 @@ impl Renderer {
             let h = h.min(max_h - y).max(1.0);
             pass.set_viewport(x, y, w, h, 0.0, 1.0);
             pass.set_pipeline(&self.out_pipeline);
-            pass.set_bind_group(0, if use_grade { &t.out_bg_b } else { &t.out_bg_a }, &[]);
+            let bg = if use_grade {
+                t.grade.as_ref().map(|g| &g.out_bg_b).unwrap_or(&t.out_bg_a)
+            } else {
+                &t.out_bg_a
+            };
+            pass.set_bind_group(0, bg, &[]);
             pass.draw(0..3, 0..1);
         }
     }
 }
 
-fn create_lut_texture(device: &wgpu::Device, queue: &wgpu::Queue, l: &lut::Lut3d) -> wgpu::TextureView {
-    let size = wgpu::Extent3d { width: l.size, height: l.size, depth_or_array_layers: l.size };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
+fn build_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    src: &str,
+    fmt: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(format!("{COLOR_LIB}\n{src}").into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: fmt,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn find_dxgi_adapter_index(device: &wgpu::Device) -> Option<u32> {
+    let luid: LUID = unsafe {
+        device.as_hal::<wgpu::hal::api::Dx12, _, _>(|hal_dev| {
+            Some(hal_dev?.raw_device().GetAdapterLuid())
+        })?
+    };
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(idx) {
+            if let Ok(desc) = adapter.GetDesc1() {
+                if desc.AdapterLuid.LowPart == luid.LowPart
+                    && desc.AdapterLuid.HighPart == luid.HighPart
+                {
+                    return Some(idx);
+                }
+            }
+            idx += 1;
+        }
+        None
+    }
+}
+
+fn create_lut_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    l: &lut::Lut3d,
+) -> wgpu::TextureView {
+    let size = wgpu::Extent3d {
+        width: l.size,
+        height: l.size,
+        depth_or_array_layers: l.size,
+    };
+    let tex3d = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("lut3d"),
         size,
         mip_level_count: 1,
@@ -735,10 +1114,19 @@ fn create_lut_texture(device: &wgpu::Device, queue: &wgpu::Queue, l: &lut::Lut3d
         view_formats: &[],
     });
     queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex3d,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
         &l.to_rgba16f(),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(l.size * 8), rows_per_image: Some(l.size) },
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(l.size * 8),
+            rows_per_image: Some(l.size),
+        },
         size,
     );
-    tex.create_view(&Default::default())
+    tex3d.create_view(&Default::default())
 }

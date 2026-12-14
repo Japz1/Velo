@@ -7,13 +7,14 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use player_core::config::parse_hex_color;
+use player_core::config::{parse_hex_color, Subtitle as SubCfg, Theme};
 use player_core::{
     fmt_time, is_in_intro_chapter, AbRepeat, Config, MediaInfo, Playlist, RecentFiles, Transform,
 };
 use player_sub::SubtitleState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const LUCIDE_FONT: &[u8] = include_bytes!("../../../assets/lucide.ttf");
@@ -268,6 +269,15 @@ pub struct UiSnapshot<'a> {
     pub file_hovered: bool,
 }
 
+struct CachedSubtitleGalley {
+    text: String,
+    wrap_w_px: u32,
+    cfg: SubCfg,
+    fill: Arc<egui::Galley>,
+    shadow: Option<Arc<egui::Galley>>,
+    outline: Option<Arc<egui::Galley>>,
+}
+
 pub struct UiState {
     pub show_settings: bool,
     pub show_playlist: bool,
@@ -278,6 +288,8 @@ pub struct UiState {
     osd_toast: Option<(String, Instant)>,
     seeking: bool,
     seek_val: f64,
+    applied_theme: Option<Theme>,
+    sub_cache: Option<CachedSubtitleGalley>,
 }
 
 impl Default for UiState {
@@ -292,6 +304,8 @@ impl Default for UiState {
             osd_toast: None,
             seeking: false,
             seek_val: 0.0,
+            applied_theme: None,
+            sub_cache: None,
         }
     }
 }
@@ -326,21 +340,25 @@ impl UiState {
         let muted_fg = Color32::from_rgba_unmultiplied(220, 224, 232, 165);
         let radius = CornerRadius::same(snap.cfg.theme.corner_radius.round().clamp(8.0, 12.0) as u8);
 
-        let mut style = (*ctx.style()).clone();
-        style.visuals.dark_mode = true;
-        style.visuals.window_fill = panel_bg;
-        style.visuals.window_stroke = border;
-        style.visuals.window_corner_radius = radius;
-        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
-        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 34);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
-        style.visuals.widgets.active.bg_fill = accent;
-        style.visuals.selection.bg_fill = accent;
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, accent_fg);
-        style.visuals.override_text_color = Some(fg);
-        style.spacing.button_padding = Vec2::new(8.0, 5.0);
-        ctx.set_style(style);
+        // Apply egui::Style only when Theme changes (zero per-frame Style clone/BTreeMap alloc).
+        if self.applied_theme.as_ref() != Some(&snap.cfg.theme) {
+            let mut style = (*ctx.style()).clone();
+            style.visuals.dark_mode = true;
+            style.visuals.window_fill = panel_bg;
+            style.visuals.window_stroke = border;
+            style.visuals.window_corner_radius = radius;
+            style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+            style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+            style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 34);
+            style.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
+            style.visuals.widgets.active.bg_fill = accent;
+            style.visuals.selection.bg_fill = accent;
+            style.visuals.selection.stroke = Stroke::new(1.0_f32, accent_fg);
+            style.visuals.override_text_color = Some(fg);
+            style.spacing.button_padding = Vec2::new(8.0, 5.0);
+            ctx.set_style(style);
+            self.applied_theme = Some(snap.cfg.theme.clone());
+        }
 
         // 1. Subtitles (always visible when active).
         self.draw_subtitles(ctx, snap);
@@ -1042,7 +1060,7 @@ impl UiState {
             });
     }
 
-    fn draw_subtitles(&self, ctx: &egui::Context, snap: &UiSnapshot<'_>) {
+    fn draw_subtitles(&mut self, ctx: &egui::Context, snap: &UiSnapshot<'_>) {
         let lines = snap.subs.current_text(snap.pos);
         if lines.is_empty() {
             return;
@@ -1050,9 +1068,6 @@ impl UiState {
         let text = lines.join("\n");
         let rect = ctx.screen_rect();
         let sc = &snap.cfg.subtitle;
-        let font = FontId::proportional(sc.size.clamp(12.0, 96.0));
-        let color = hex_to_color(&sc.color, Color32::WHITE);
-        let outline = hex_to_color(&sc.outline_color, Color32::BLACK);
         let anchor_y = rect.top() + rect.height() * sc.position.clamp(0.05, 0.96);
         let pos = Pos2::new(rect.center().x, anchor_y);
 
@@ -1061,26 +1076,51 @@ impl UiState {
             egui::Id::new("subtitle-layer"),
         ));
         let wrap_w = (rect.width() * 0.88).max(200.0);
-        let galley = painter.layout(text.clone(), font.clone(), color, wrap_w);
-        let top_left = Pos2::new(pos.x - galley.size().x * 0.5, pos.y - galley.size().y);
+        let wrap_w_px = wrap_w.round() as u32;
 
-        if sc.shadow > 0.1 {
-            let g_sh = painter.layout(
-                text.clone(),
-                font.clone(),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 170),
-                wrap_w,
-            );
-            painter.galley(top_left + Vec2::splat(sc.shadow), g_sh, Color32::TRANSPARENT);
+        let hit = self.sub_cache.as_ref().map(|c| {
+            c.text == text && c.wrap_w_px == wrap_w_px && &c.cfg == sc
+        }).unwrap_or(false);
+
+        if !hit {
+            let font = FontId::proportional(sc.size.clamp(12.0, 96.0));
+            let color = hex_to_color(&sc.color, Color32::WHITE);
+            let outline_col = hex_to_color(&sc.outline_color, Color32::BLACK);
+            let fill = painter.layout(text.clone(), font.clone(), color, wrap_w);
+            let shadow = (sc.shadow > 0.1).then(|| {
+                painter.layout(
+                    text.clone(),
+                    font.clone(),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                    wrap_w,
+                )
+            });
+            let outline = (sc.outline > 0.1).then(|| {
+                painter.layout(text.clone(), font, outline_col, wrap_w)
+            });
+            self.sub_cache = Some(CachedSubtitleGalley {
+                text,
+                wrap_w_px,
+                cfg: sc.clone(),
+                fill,
+                shadow,
+                outline,
+            });
         }
-        if sc.outline > 0.1 {
+
+        let cache = self.sub_cache.as_ref().unwrap();
+        let top_left = Pos2::new(pos.x - cache.fill.size().x * 0.5, pos.y - cache.fill.size().y);
+
+        if let Some(g_sh) = &cache.shadow {
+            painter.galley(top_left + Vec2::splat(sc.shadow), g_sh.clone(), Color32::TRANSPARENT);
+        }
+        if let Some(g_ol) = &cache.outline {
             let d = sc.outline.clamp(0.5, 5.0);
-            let g_ol = painter.layout(text, font, outline, wrap_w);
             for (ox, oy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d), (-d, -d), (d, -d), (-d, d), (d, d)] {
                 painter.galley(top_left + Vec2::new(ox, oy), g_ol.clone(), Color32::TRANSPARENT);
             }
         }
-        painter.galley(top_left, galley, Color32::TRANSPARENT);
+        painter.galley(top_left, cache.fill.clone(), Color32::TRANSPARENT);
     }
 }
 

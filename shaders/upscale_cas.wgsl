@@ -17,7 +17,7 @@ struct OutParams {
     content_hdr: u32,
     white: f32,           // Reinhard white point (peak / SDR white)
     sdr_white: f32,       // nits
-    _pad0: f32,
+    srgb_fast: u32,       // 1 = input is already perceptual sRGB (skip linear_to_srgb pow)
     _pad1: f32,
     _pad2: f32,
 };
@@ -120,6 +120,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         c = cas(c, uv);
     }
 
+    if (o.srgb_fast == 1u) {
+        return vec4<f32>(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
     if (o.output_hdr == 1u) {
         // scRGB: linear, BT.709 primaries, 1.0 = 80 nits.
         return vec4<f32>(c * (o.sdr_white / 80.0), 1.0);

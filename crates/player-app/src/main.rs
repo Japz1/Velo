@@ -28,6 +28,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Fullscreen, Window, WindowAttributes, WindowId};
 
 fn main() -> Result<()> {
+    let boot_time = Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let cfg_path = Config::default_path();
@@ -43,7 +44,7 @@ fn main() -> Result<()> {
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
-    let mut app = PlayerApp::new(cfg, watcher, playlist, recent);
+    let mut app = PlayerApp::new(cfg, watcher, playlist, recent, boot_time);
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -57,6 +58,8 @@ struct PlayerApp {
     clock: Arc<MasterClock>,
     audio_shared: Arc<AudioShared>,
     audio: Option<AudioOutput>,
+    audio_tried: bool,
+    boot_time: Instant,
     subs: SharedSubs,
     info: SharedMediaInfo,
     cached_info: MediaInfo,
@@ -66,6 +69,7 @@ struct PlayerApp {
     current_frame_dur: f64,
     last_hw_decoded: bool,
     video_eof: bool,
+    pending_step: bool,
     ab: AbRepeat,
     hdr_mode: String,
     modifiers: ModifiersState,
@@ -84,17 +88,16 @@ struct PlayerApp {
 }
 
 impl PlayerApp {
-    fn new(cfg: Config, watcher: ConfigWatcher, playlist: Playlist, recent: RecentFiles) -> Self {
+    fn new(
+        cfg: Config,
+        watcher: ConfigWatcher,
+        playlist: Playlist,
+        recent: RecentFiles,
+        boot_time: Instant,
+    ) -> Self {
         let clock = Arc::new(MasterClock::new());
         let audio_shared = AudioShared::new(clock.clone());
         audio_shared.set_volume(cfg.general.volume);
-        let audio = match AudioOutput::open(audio_shared.clone(), 64) {
-            Ok(a) => Some(a),
-            Err(e) => {
-                log::warn!("audio output unavailable: {e}");
-                None
-            }
-        };
         let keymap = KeyMap::from_config(&cfg);
         let hdr_mode = cfg.video.hdr.clone();
         Self {
@@ -105,7 +108,9 @@ impl PlayerApp {
             recent,
             clock,
             audio_shared,
-            audio,
+            audio: None,
+            audio_tried: false,
+            boot_time,
             subs: Arc::new(RwLock::new(SubtitleState::default())),
             info: Arc::new(RwLock::new(MediaInfo::default())),
             cached_info: MediaInfo::default(),
@@ -115,6 +120,7 @@ impl PlayerApp {
             current_frame_dur: 1.0 / 24.0,
             last_hw_decoded: false,
             video_eof: false,
+            pending_step: false,
             ab: AbRepeat::Off,
             hdr_mode,
             modifiers: ModifiersState::empty(),
@@ -197,17 +203,31 @@ impl PlayerApp {
         self.egui_ctx.set_fonts(fonts);
     }
 
+    fn ensure_audio(&mut self) {
+        if self.audio_tried {
+            return;
+        }
+        self.audio_tried = true;
+        match AudioOutput::open(self.audio_shared.clone()) {
+            Ok(a) => self.audio = Some(a),
+            Err(e) => log::warn!("audio output unavailable: {e}"),
+        }
+    }
+
     fn open_current(&mut self) {
         let Some(path) = self.playlist.current().cloned() else { return };
+        self.ensure_audio();
         if let Some(s) = self.session.take() {
             s.close();
         }
+        let serial = self.audio_shared.serial.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(a) = &self.audio {
-            a.drain();
+            a.reset(serial);
         }
         self.pending_frames.clear();
         self.current_frame_pts = 0.0;
         self.video_eof = false;
+        self.pending_step = false;
         self.ab = AbRepeat::Off;
         if let Some(r) = &mut self.renderer {
             r.clear_video();
@@ -224,21 +244,22 @@ impl PlayerApp {
             }
         }
 
-        let serial = self.audio_shared.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let serial_arc = Arc::new(std::sync::atomic::AtomicU64::new(serial));
         self.clock.set(0.0);
         self.clock.set_paused(self.cfg.general.resume_paused);
         self.clock.set_audio_driven(false);
         self.audio_shared.active.store(false, Ordering::Release);
 
+        let dxgi_adapter = self.renderer.as_ref().and_then(|r| r.dxgi_adapter_index);
         let audio_arg = self
             .audio
             .as_ref()
-            .map(|a| (a.rate, a.channels, a.sender()));
+            .map(|a| (a.rate, a.channels, a.ring()));
 
         match MediaSession::open(
             &path,
             self.cfg.general.hwdec,
+            dxgi_adapter,
             audio_arg,
             self.subs.clone(),
             self.info.clone(),
@@ -271,15 +292,19 @@ impl PlayerApp {
 
     fn seek_to(&mut self, target: f64) {
         let Some(sess) = &self.session else { return };
-        let dur = self.info.read().unwrap().duration;
+        let dur = self.cached_info.duration;
         let target = if dur > 0.0 { target.clamp(0.0, dur) } else { target.max(0.0) };
         let new_serial = sess.seek(target);
         self.audio_shared.serial.store(new_serial, Ordering::Release);
         if let Some(a) = &self.audio {
-            a.drain();
+            a.reset(new_serial);
         }
-        self.pending_frames.clear();
+        for f in self.pending_frames.drain(..) {
+            sess.pool.recycle(f);
+        }
         self.video_eof = false;
+        self.pending_step = self.clock.paused();
+        self.clock.set_audio_driven(false);
         self.clock.set(target);
         self.current_frame_pts = target;
     }
@@ -334,9 +359,7 @@ impl PlayerApp {
                 self.clock.set_paused(true);
                 if let Some(sess) = &self.session {
                     sess.step_forward();
-                    if let Some(f) = self.pop_next_frame_blocking(200) {
-                        self.present_frame(f);
-                    }
+                    self.pending_step = true;
                 }
             }
             UiAction::FrameBack => {
@@ -347,12 +370,13 @@ impl PlayerApp {
                     let s = sess.step_backward(target);
                     self.audio_shared.serial.store(s, Ordering::Release);
                     if let Some(a) = &self.audio {
-                        a.drain();
+                        a.reset(s);
                     }
-                    self.pending_frames.clear();
-                    if let Some(f) = self.pop_next_frame_blocking(600) {
-                        self.present_frame(f);
+                    for f in self.pending_frames.drain(..) {
+                        sess.pool.recycle(f);
                     }
+                    self.clock.set_audio_driven(false);
+                    self.pending_step = true;
                 }
             }
             UiAction::AbRepeat => {
@@ -360,14 +384,16 @@ impl PlayerApp {
                 self.ui.toast(self.ab.label());
             }
             UiAction::SkipIntro => {
-                let ch = self.info.read().unwrap().chapters.clone();
-                let target = skip_intro_target(&ch, self.clock.get(), self.cfg.general.skip_seconds);
+                let target = skip_intro_target(
+                    &self.cached_info.chapters,
+                    self.clock.get(),
+                    self.cfg.general.skip_seconds,
+                );
                 self.seek_to(target);
                 self.ui.toast(format!("Skipped to {}", player_core::fmt_time(target)));
             }
             UiAction::SkipOutro => {
-                let ch = self.info.read().unwrap().chapters.clone();
-                match skip_outro_target(&ch, self.clock.get()) {
+                match skip_outro_target(&self.cached_info.chapters, self.clock.get()) {
                     Some(t) => {
                         self.seek_to(t);
                         self.ui.toast(format!("Skipped to {}", player_core::fmt_time(t)));
@@ -380,21 +406,28 @@ impl PlayerApp {
                 }
             }
             UiAction::NextChapter => {
-                let ch = self.info.read().unwrap().chapters.clone();
                 let now = self.clock.get();
-                if let Some(c) = ch.iter().find(|c| c.start > now + 0.5) {
-                    let t = c.start;
-                    let title = c.title.clone();
+                if let Some((t, title)) = self
+                    .cached_info
+                    .chapters
+                    .iter()
+                    .find(|c| c.start > now + 0.5)
+                    .map(|c| (c.start, c.title.clone()))
+                {
                     self.seek_to(t);
                     self.ui.toast(title);
                 }
             }
             UiAction::PrevChapter => {
-                let ch = self.info.read().unwrap().chapters.clone();
                 let now = self.clock.get();
-                if let Some(c) = ch.iter().rev().find(|c| c.start < now - 2.0) {
-                    let t = c.start;
-                    let title = c.title.clone();
+                if let Some((t, title)) = self
+                    .cached_info
+                    .chapters
+                    .iter()
+                    .rev()
+                    .find(|c| c.start < now - 2.0)
+                    .map(|c| (c.start, c.title.clone()))
+                {
                     self.seek_to(t);
                     self.ui.toast(title);
                 }
@@ -463,6 +496,10 @@ impl PlayerApp {
                 if let Some(w) = &self.window {
                     if w.fullscreen().is_some() {
                         w.set_fullscreen(None);
+                    } else if self.ui.show_tools || self.ui.show_settings || self.ui.show_playlist {
+                        self.ui.show_tools = false;
+                        self.ui.show_settings = false;
+                        self.ui.show_playlist = false;
                     }
                 }
             }
@@ -565,8 +602,25 @@ impl PlayerApp {
                 }
             }
             UiAction::SetHdrMode(m) => {
-                self.hdr_mode = m;
-                self.ui.toast("HDR mode updates on next restart");
+                self.hdr_mode = m.clone();
+                let want_hdr = match m.to_ascii_lowercase().as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => win11::monitor_supports_hdr(),
+                };
+                if let Some(r) = &mut self.renderer {
+                    if r.set_hdr_output(want_hdr) {
+                        self.egui_wgpu = Some(egui_wgpu::Renderer::new(
+                            &r.device,
+                            r.format(),
+                            None,
+                            1,
+                            false,
+                        ));
+                    }
+                    let label = if r.hdr_output { "HDR10 (scRGB)" } else { "SDR" };
+                    self.ui.toast(format!("Output: {label}"));
+                }
             }
             UiAction::ResetColor => {
                 if let Some(r) = &mut self.renderer {
@@ -586,55 +640,18 @@ impl PlayerApp {
         }
     }
 
-    fn pop_next_frame_blocking(&mut self, timeout_ms: u64) -> Option<VideoFrame> {
-        let cur = self.session.as_ref()?.serial.load(Ordering::Acquire);
-        let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        loop {
-            if let Some(f) = self.pending_frames.pop_front() {
-                if f.serial >= cur {
-                    return Some(f);
-                }
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return None;
-            }
-            match self.session.as_ref()?.video_rx.recv_timeout(rem.min(std::time::Duration::from_millis(15))) {
-                Ok(VideoMsg::Frame(f)) => {
-                    if f.serial >= cur {
-                        return Some(f);
-                    }
-                }
-                Ok(VideoMsg::Eof(s)) if s >= cur => {
-                    self.video_eof = true;
-                    return None;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn present_frame(&mut self, f: VideoFrame) {
-        self.current_frame_pts = f.pts;
-        if f.duration > 0.0 {
-            self.current_frame_dur = f.duration;
-        }
-        self.last_hw_decoded = f.hw_decoded;
-        self.clock.set(f.pts);
-        if let Some(r) = &mut self.renderer {
-            r.upload(&f);
-        }
-    }
-
     fn pump_video(&mut self) {
         let Some(sess) = &self.session else { return };
         let cur_serial = sess.serial.load(Ordering::Acquire);
+        let pool = sess.pool.clone();
         while self.pending_frames.len() < 4 {
             let Ok(msg) = sess.video_rx.try_recv() else { break };
             match msg {
                 VideoMsg::Frame(f) => {
                     if f.serial >= cur_serial {
                         self.pending_frames.push_back(f);
+                    } else {
+                        pool.recycle(f);
                     }
                 }
                 VideoMsg::Eof(s) => {
@@ -647,23 +664,32 @@ impl PlayerApp {
         // Drop stale frames from earlier seeks.
         while let Some(front) = self.pending_frames.front() {
             if front.serial < cur_serial {
-                self.pending_frames.pop_front();
+                if let Some(old) = self.pending_frames.pop_front() {
+                    pool.recycle(old);
+                }
             } else {
                 break;
             }
         }
 
-        // First frame after opening/seeking: display immediately even when paused.
-        if let Some(r) = &mut self.renderer {
-            if !r.has_video() {
-                if let Some(f) = self.pending_frames.pop_front() {
-                    self.current_frame_pts = f.pts;
-                    if f.duration > 0.0 {
-                        self.current_frame_dur = f.duration;
-                    }
-                    self.last_hw_decoded = f.hw_decoded;
+        // First frame after opening/seeking, or a non-blocking single-frame step while paused.
+        let need_first = self.renderer.as_ref().map(|r| !r.has_video()).unwrap_or(false);
+        if need_first || self.pending_step {
+            if let Some(f) = self.pending_frames.pop_front() {
+                self.pending_step = false;
+                self.current_frame_pts = f.pts;
+                if f.duration > 0.0 {
+                    self.current_frame_dur = f.duration;
+                }
+                self.last_hw_decoded = f.hw_decoded;
+                if self.clock.paused() {
+                    self.clock.set(f.pts);
+                }
+                if let Some(r) = &mut self.renderer {
                     r.upload(&f);
                 }
+                pool.recycle(f);
+                self.needs_redraw = true;
             }
         }
 
@@ -680,6 +706,9 @@ impl PlayerApp {
         let mut chosen: Option<VideoFrame> = None;
         while let Some(front) = self.pending_frames.front() {
             if front.pts <= now_pts + 0.004 {
+                if let Some(prev) = chosen.take() {
+                    pool.recycle(prev);
+                }
                 chosen = self.pending_frames.pop_front();
             } else {
                 break;
@@ -694,6 +723,7 @@ impl PlayerApp {
             if let Some(r) = &mut self.renderer {
                 r.upload(&f);
             }
+            pool.recycle(f);
         }
 
         // Auto-advance playlist at end of file (video or audio-only).
@@ -795,8 +825,8 @@ impl PlayerApp {
         for (id, delta) in &full_output.textures_delta.set {
             egui_wgpu.update_texture(&renderer.device, &renderer.queue, *id, delta);
         }
-        egui_wgpu.update_buffers(&renderer.device, &renderer.queue, &mut encoder, &paint_jobs, &screen_desc);
-        {
+        if !paint_jobs.is_empty() {
+            egui_wgpu.update_buffers(&renderer.device, &renderer.queue, &mut encoder, &paint_jobs, &screen_desc);
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui-hud"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -830,8 +860,16 @@ impl ApplicationHandler for PlayerApp {
             .with_title("rust-win11-player")
             .with_decorations(false)
             .with_visible(false)
+            .with_min_inner_size(LogicalSize::new(420.0, 300.0))
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                win11::show_error_box("rust-win11-player", &format!("Failed to create window:\n{e}"));
+                event_loop.exit();
+                return;
+            }
+        };
 
         win11::apply_dwm(
             &window,
@@ -849,8 +887,17 @@ impl ApplicationHandler for PlayerApp {
             _ => win11::monitor_supports_hdr(),
         };
         let sz = window.inner_size();
-        let mut renderer = pollster::block_on(Renderer::new(window.clone(), sz.width, sz.height, want_hdr))
-            .expect("init wgpu DX12 renderer");
+        let mut renderer = match pollster::block_on(Renderer::new(window.clone(), sz.width, sz.height, want_hdr)) {
+            Ok(r) => r,
+            Err(e) => {
+                win11::show_error_box(
+                    "rust-win11-player — GPU Error",
+                    &format!("DirectX 12 GPU initialization failed:\n{e:#}\n\nMake sure your GPU drivers support DirectX 12."),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         renderer.settings.scaler = Scaler::parse(&self.cfg.video.scaler);
         renderer.settings.sharpness = self.cfg.video.sharpness;
         renderer.settings.brightness = self.cfg.video.brightness;
@@ -885,6 +932,10 @@ impl ApplicationHandler for PlayerApp {
         // Render the initial frame while hidden so the window appears without a white flash.
         self.render_frame(event_loop);
         window.set_visible(true);
+        log::info!(
+            "cold start: window visible in {:.1} ms",
+            self.boot_time.elapsed().as_secs_f64() * 1000.0
+        );
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -928,13 +979,14 @@ impl ApplicationHandler for PlayerApp {
             {
                 if let Some(w) = &self.window {
                     if !w.is_maximized() && w.fullscreen().is_none() {
-                        if let Some(dir) = resize_direction(self.cursor_pos, w.inner_size()) {
+                        if let Some(dir) = resize_direction(self.cursor_pos, w.inner_size(), w.scale_factor()) {
                             let _ = w.drag_resize_window(dir);
                             return;
                         }
                     }
                 }
                 if !egui_consumed {
+                    self.ui.show_tools = false;
                     self.ui.poke();
                     if let Some(prev) = self.last_click {
                         if prev.elapsed() < std::time::Duration::from_millis(320) {
@@ -998,18 +1050,21 @@ impl ApplicationHandler for PlayerApp {
             self.needs_redraw = true;
         }
         let playing = !self.clock.paused() && self.session.is_some();
-        if playing || self.needs_redraw {
+        if playing || self.pending_step || self.needs_redraw {
             self.needs_redraw = false;
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
         }
-        if playing {
-            let wait_ms = self
-                .pending_frames
-                .front()
-                .map(|f| ((f.pts - self.clock.get()) * 1000.0).clamp(2.0, 16.0) as u64)
-                .unwrap_or(12);
+        if playing || self.pending_step {
+            let wait_ms = if self.pending_step {
+                8
+            } else {
+                self.pending_frames
+                    .front()
+                    .map(|f| ((f.pts - self.clock.get()) * 1000.0).clamp(2.0, 16.0) as u64)
+                    .unwrap_or(12)
+            };
             event_loop.set_control_flow(ControlFlow::WaitUntil(
                 Instant::now() + std::time::Duration::from_millis(wait_ms),
             ));
@@ -1026,9 +1081,10 @@ impl ApplicationHandler for PlayerApp {
 fn resize_direction(
     pos: winit::dpi::PhysicalPosition<f64>,
     size: winit::dpi::PhysicalSize<u32>,
+    scale_factor: f64,
 ) -> Option<winit::window::ResizeDirection> {
     use winit::window::ResizeDirection as D;
-    let m = 6.0;
+    let m = (8.0 * scale_factor).max(6.0);
     let (x, y) = (pos.x, pos.y);
     let (w, h) = (size.width as f64, size.height as f64);
     let left = x < m;
