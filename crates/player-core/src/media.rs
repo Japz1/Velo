@@ -1,22 +1,24 @@
 use std::sync::Arc;
 
-/// Pixel layout of a decoded video frame as uploaded to the GPU.
+/// Tata letak piksel frame video yang sudah didekode untuk diunggah ke GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PixelLayout {
-    /// Y plane + interleaved UV plane, 8-bit (NV12).
+    /// Bidang Y + bidang UV berselang, 8-bit (NV12).
     Nv12,
-    /// Y plane + interleaved UV plane, 16-bit MSB-aligned (P010/P016).
+    /// Bidang Y + bidang UV berselang, 16-bit rata MSB (P010/P016).
     P010,
-    /// Three planes, 8-bit, 4:2:0.
+    /// Tiga bidang, 8-bit, 4:2:0.
     Yuv420p,
-    /// Three planes, 16-bit little endian, LSB-aligned 10-bit (yuv420p10le).
+    /// Tiga bidang, 16-bit little endian, 10-bit rata LSB (yuv420p10le).
     Yuv420p10,
 }
 
 impl PixelLayout {
+    /// Mengembalikan `true` jika tata letak piksel menggunakan komponen 16-bit.
     pub fn is_16bit(self) -> bool {
         matches!(self, PixelLayout::P010 | PixelLayout::Yuv420p10)
     }
+    /// Mengembalikan jumlah bidang (plane) pada tata letak piksel ini.
     pub fn plane_count(self) -> usize {
         match self {
             PixelLayout::Nv12 | PixelLayout::P010 => 2,
@@ -46,11 +48,12 @@ pub struct ColorInfo {
     pub matrix: ColorMatrix,
     pub full_range: bool,
     pub transfer: Transfer,
-    /// Primaries are BT.2020 (need conversion to BT.709 for display).
+    /// Warna primer menggunakan BT.2020 (perlu konversi ke BT.709 untuk tampilan).
     pub bt2020_primaries: bool,
 }
 
 impl ColorInfo {
+    /// Mengembalikan `true` jika fungsi transfer memakai HDR (PQ atau HLG).
     pub fn is_hdr(&self) -> bool {
         matches!(self.transfer, Transfer::Pq | Transfer::Hlg)
     }
@@ -64,8 +67,8 @@ pub struct Plane {
     pub height: u32,
 }
 
-/// Zero-copy D3D11 -> DX12 shared GPU plane textures + shared fence sync.
-/// `owner` keeps the underlying Windows NT handles alive until the renderer drops them.
+/// Tekstur bidang GPU bersama D3D11 -> DX12 tanpa salin + sinkronisasi fence bersama.
+/// `owner` menjaga handle Windows NT tetap hidup hingga renderer melepasnya.
 #[derive(Clone, Debug)]
 pub struct GpuSharedPlanes {
     pub generation: u64,
@@ -77,7 +80,7 @@ pub struct GpuSharedPlanes {
     pub owner: Arc<dyn std::any::Any + Send + Sync>,
 }
 
-/// A decoded picture ready for GPU upload or direct zero-copy DX12 sampling.
+/// Gambar hasil dekode yang siap diunggah ke GPU atau disampel langsung DX12 tanpa salin.
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub serial: u64,
@@ -90,22 +93,23 @@ pub struct VideoFrame {
     pub planes: Vec<Plane>,
     pub gpu_planes: Option<GpuSharedPlanes>,
     pub hw_decoded: bool,
-    /// Pixel (sample) aspect ratio; 1.0 for square pixels.
+    /// Rasio aspek piksel (sampel); 1.0 untuk piksel persegi.
     pub sample_aspect: f32,
 }
 
 impl VideoFrame {
-    /// Display aspect ratio (width / height) including anamorphic pixels.
+    /// Mengembalikan rasio aspek tampilan (lebar / tinggi) termasuk piksel anamorfik.
     pub fn display_aspect(&self) -> f32 {
         self.width as f32 * self.sample_aspect / self.height.max(1) as f32
     }
 
+    /// Mengembalikan total ukuran byte dari seluruh bidang frame.
     pub fn byte_size(&self) -> usize {
         self.planes.iter().map(|p| p.data.len()).sum()
     }
 }
 
-/// Interleaved f32 PCM at the output device rate and channel count.
+/// PCM f32 berselang pada laju dan jumlah kanal perangkat keluaran.
 #[derive(Clone, Debug)]
 pub struct AudioChunk {
     pub serial: u64,
@@ -113,7 +117,7 @@ pub struct AudioChunk {
     pub samples: Vec<f32>,
 }
 
-/// Messages flowing from the decoders to the render / audio threads.
+/// Pesan yang mengalir dari dekoder ke thread render atau audio.
 #[derive(Debug)]
 pub enum VideoMsg {
     Frame(VideoFrame),
@@ -149,7 +153,7 @@ pub enum StreamKind {
     Subtitle,
 }
 
-/// Static information about an opened media file.
+/// Informasi statis mengenai file media yang dibuka.
 #[derive(Clone, Debug, Default)]
 pub struct MediaInfo {
     pub path: String,

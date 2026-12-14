@@ -1,12 +1,12 @@
-//! Media demuxer and decoder pipeline.
+//! Pipeline demuxer dan decoder media.
 //!
-//! Spawns three worker threads for each opened file:
-//! 1. Demuxer thread: reads container packets within a strict 24 MB byte budget,
-//!    handles instant zero-sleep seeks, and feeds embedded text subtitle packets.
-//! 2. Video decoder thread: decodes packets (D3D11VA zero-copy DX12 interop with
-//!    automatic mid-stream multi-threaded software fallback) into the frame queue.
-//! 3. Audio decoder thread: decodes and resamples audio directly into a lock-free
-//!    SPSC `AudioRing` using a single reused `AVFrame` (zero per-packet heap alloc).
+//! Menjalankan tiga thread pekerja untuk setiap file yang dibuka:
+//! 1. Thread demuxer: membaca paket container dalam batas anggaran 24 MB,
+//!    menangani seek instan tanpa jeda, dan menyalurkan paket subtitle teks tertanam.
+//! 2. Thread video decoder: mendekode paket (interop D3D11VA DX12 tanpa salinan CPU
+//!    dengan fallback software multi-thread otomatis di tengah stream) ke antrean frame.
+//! 3. Thread audio decoder: mendekode dan melakukan resample audio langsung ke `AudioRing`
+//!    SPSC bebas kunci memakai satu `AVFrame` yang dipakai ulang (nol alokasi heap per paket).
 
 pub mod d3d11_interop;
 
@@ -35,18 +35,19 @@ use std::time::Duration;
 
 const VIDEO_PKT_CAP: usize = 128;
 const AUDIO_PKT_CAP: usize = 256;
-/// Byte budget for demuxer packet overflow buffers (24 MB total across 4K/8K bursts).
+/// Anggaran byte untuk buffer luapan paket demuxer (total 24 MB untuk lonjakan 4K/8K).
 const MAX_OVERFLOW_BYTES: usize = 24 * 1024 * 1024;
-/// Decoded video frame queue capacity.
+/// Kapasitas antrean frame video hasil dekode.
 pub const VIDEO_FRAME_CAP: usize = 4;
 
-/// Reusable plane buffer pool for software-decoded frames.
+/// Pool buffer plane yang dipakai ulang untuk frame hasil dekode software.
 #[derive(Clone, Default)]
 pub struct FramePool {
     bufs: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl FramePool {
+    /// Mengambil buffer dari pool yang kapasitasnya mencukupi `len`, atau mengalokasikan yang baru.
     pub fn take(&self, len: usize) -> Vec<u8> {
         if let Ok(mut g) = self.bufs.lock() {
             if let Some(pos) = g
@@ -61,6 +62,7 @@ impl FramePool {
         Vec::with_capacity(len)
     }
 
+    /// Mengembalikan buffer plane dari `frame` ke pool agar dapat dipakai ulang.
     pub fn recycle(&self, frame: VideoFrame) {
         if frame.planes.is_empty() {
             return;
@@ -91,6 +93,7 @@ enum DecPacket {
 }
 
 impl DecPacket {
+    /// Mengembalikan ukuran payload paket dalam byte, atau 0 untuk pesan kontrol.
     fn byte_len(&self) -> usize {
         match self {
             DecPacket::Packet { pkt, .. } => pkt.size.max(0) as usize,
@@ -109,6 +112,7 @@ pub struct MediaSession {
 }
 
 impl MediaSession {
+    /// Membuka file media, mengisi metadata, dan memulai thread demuxer serta decoder.
     pub fn open(
         path: &Path,
         hwdec: bool,
@@ -308,17 +312,20 @@ impl MediaSession {
         Ok(Self { cmd_tx, video_rx, pool, serial, quit, threads })
     }
 
+    /// Meminta seek ke posisi `target` detik dan mengembalikan serial generasi baru.
     pub fn seek(&self, target: f64) -> u64 {
         let s = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.cmd_tx.send(DemuxCmd::Seek { target: target.max(0.0), serial: s });
         s
     }
 
+    /// Meminta langkah maju satu frame ke thread demuxer.
     pub fn step_forward(&self) {
         let s = self.serial.load(Ordering::Acquire);
         let _ = self.cmd_tx.send(DemuxCmd::StepForward { serial: s });
     }
 
+    /// Meminta langkah mundur ke `target_pts` detik dan mengembalikan serial generasi baru.
     pub fn step_backward(&self, target_pts: f64) -> u64 {
         let s = self.serial.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self
@@ -327,6 +334,7 @@ impl MediaSession {
         s
     }
 
+    /// Menghentikan seluruh thread pekerja dan menutup sesi media.
     pub fn close(mut self) {
         self.quit.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(DemuxCmd::Quit);
@@ -337,6 +345,7 @@ impl MediaSession {
 }
 
 impl Drop for MediaSession {
+    /// Menghentikan thread pekerja saat `MediaSession` dilepas.
     fn drop(&mut self) {
         self.quit.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(DemuxCmd::Quit);
@@ -346,19 +355,23 @@ impl Drop for MediaSession {
     }
 }
 
+/// Mencari indeks stream terbaik untuk tipe media `kind` di dalam container.
 fn find_best(fmt: &mut AVFormatContextInput, kind: ffi::AVMediaType) -> Option<usize> {
     fmt.find_best_stream(kind).ok().flatten().map(|(idx, _)| idx)
 }
 
+/// Mengonversi `AVRational` menjadi `f64`, mengembalikan `0.0` jika penyebut nol.
 fn rational_to_f64(r: ffi::AVRational) -> f64 {
     if r.den == 0 { 0.0 } else { r.num as f64 / r.den as f64 }
 }
 
+/// Membaca nilai string untuk `key` dari `AVDictionaryRef`.
 fn dict_get(dict: &rsmpeg::avutil::AVDictionaryRef<'_>, key: &str) -> Option<String> {
     let ck = CString::new(key).ok()?;
     dict.get(&ck, None, 0).map(|e| e.value().to_string_lossy().into_owned())
 }
 
+/// Membaca nilai string untuk `key` dari pointer mentah `AVDictionary`.
 unsafe fn c_dict_get(dict: *mut ffi::AVDictionary, key: &str) -> Option<String> {
     let ck = CString::new(key).ok()?;
     let entry = ffi::av_dict_get(dict, ck.as_ptr(), std::ptr::null(), 0);
@@ -368,6 +381,7 @@ unsafe fn c_dict_get(dict: *mut ffi::AVDictionary, key: &str) -> Option<String> 
     Some(std::ffi::CStr::from_ptr((*entry).value).to_string_lossy().into_owned())
 }
 
+/// Membuka decoder video dengan D3D11VA jika `want_hw` aktif, lalu fallback ke software.
 fn open_video_decoder(
     par: &rsmpeg::avcodec::AVCodecParametersRef<'_>,
     want_hw: bool,
@@ -409,19 +423,21 @@ fn open_video_decoder(
     open_sw_video_decoder(par).map(|c| (c, false))
 }
 
+/// Membuka decoder video software multi-thread dari parameter codec yang diberikan.
 fn open_sw_video_decoder(par: &rsmpeg::avcodec::AVCodecParameters) -> Result<AVCodecContext> {
     let codec = AVCodec::find_decoder(par.codec_id)
         .ok_or_else(|| anyhow!("unsupported video codec id {}", par.codec_id))?;
     let mut ctx = AVCodecContext::new(&codec);
     ctx.apply_codecpar(par)?;
     unsafe {
-        (*ctx.as_mut_ptr()).thread_count = 0; // auto multi-thread
+        (*ctx.as_mut_ptr()).thread_count = 0; // multi-thread otomatis
     }
     ctx.open(None).context("open software video decoder")?;
     log::info!("video decoder: {} (software multi-thread)", codec.name().to_string_lossy());
     Ok(ctx)
 }
 
+/// Membuka decoder audio dari parameter codec yang diberikan.
 fn open_audio_decoder(par: &rsmpeg::avcodec::AVCodecParametersRef<'_>) -> Result<AVCodecContext> {
     let codec = AVCodec::find_decoder(par.codec_id)
         .ok_or_else(|| anyhow!("unsupported audio codec id {}", par.codec_id))?;
@@ -432,6 +448,7 @@ fn open_audio_decoder(par: &rsmpeg::avcodec::AVCodecParametersRef<'_>) -> Result
     Ok(ctx)
 }
 
+/// Loop utama thread demuxer yang membaca paket, menangani seek, dan menyalurkan subtitle.
 #[allow(clippy::too_many_arguments)]
 fn demux_loop(
     mut fmt: AVFormatContextInput,
@@ -489,7 +506,7 @@ fn demux_loop(
             || (v_full && a_full)
             || (!any_starving && (overflow_bytes >= MAX_OVERFLOW_BYTES || v_full || a_full));
 
-        // Wait on cmd_rx directly when at EOF or throttled so Seek wakes with 0 ms latency.
+        // Tunggu langsung di cmd_rx saat EOF atau tertahan agar Seek bangun dengan latensi 0 ms.
         let cmd = if eof_sent_for.is_some() && v_overflow.is_empty() && a_overflow.is_empty() {
             cmd_rx.recv().ok()
         } else if throttled || eof_sent_for.is_some() {
@@ -612,6 +629,7 @@ fn demux_loop(
     }
 }
 
+/// Loop utama thread decoder video yang memproses paket, flush, dan fallback hardware ke software.
 #[allow(clippy::too_many_arguments)]
 fn video_decode_loop(
     rx: Receiver<DecPacket>,
@@ -699,7 +717,7 @@ fn video_decode_loop(
                     &quit,
                 );
 
-                // Mid-stream D3D11VA -> software multi-thread fallback on unsupported HW profile.
+                // Fallback D3D11VA ke software multi-thread di tengah stream saat profil HW tidak didukung.
                 if is_hw && (send_err || xfer_failed) {
                     hw_failures += 1;
                     if hw_failures > 3 {
@@ -736,7 +754,7 @@ fn video_decode_loop(
     }
 }
 
-/// Returns `true` if a hardware frame failed both zero-copy and CPU transfer.
+/// Mengambil semua frame yang siap dari decoder video; mengembalikan `true` jika frame HW gagal interop dan transfer CPU.
 #[allow(clippy::too_many_arguments)]
 fn drain_video_frames(
     ctx: &mut AVCodecContext,
@@ -759,7 +777,7 @@ fn drain_video_frames(
         if quit.load(Ordering::Acquire) || cur_serial < serial.load(Ordering::Acquire) {
             return had_hw_error;
         }
-        let mut frame = match ctx.receive_frame() {
+        let frame = match ctx.receive_frame() {
             Ok(f) => f,
             Err(_) => break,
         };
@@ -780,7 +798,7 @@ fn drain_video_frames(
 
         let color = frame_color_info(&frame);
 
-        // Fast path: True Zero-Copy D3D11VA -> DX12 shared plane textures (zero PCIe/CPU copy).
+        // Jalur cepat: tekstur plane bersama D3D11VA ke DX12 tanpa salinan PCIe/CPU.
         if frame.format == ffi::AV_PIX_FMT_D3D11 {
             let w = frame.width.max(0) as u32;
             let h = frame.height.max(0) as u32;
@@ -806,7 +824,7 @@ fn drain_video_frames(
                 }
                 continue;
             }
-            // Fallback: staging transfer to CPU RAM if shared-handle interop is unavailable.
+            // Fallback: transfer staging ke RAM CPU jika interop shared-handle tidak tersedia.
             if hw_tmp.hwframe_transfer_data(&frame).is_err() {
                 had_hw_error = true;
                 continue;
@@ -840,6 +858,7 @@ fn drain_video_frames(
     had_hw_error
 }
 
+/// Mengirim `VideoFrame` ke UI dan mendaur ulang buffer jika kanal penuh atau usang.
 fn send_video_frame(
     tx: &Sender<VideoMsg>,
     vf: VideoFrame,
@@ -860,6 +879,7 @@ fn send_video_frame(
     }
 }
 
+/// Mengekstrak informasi ruang warna dan fungsi transfer dari `AVFrame`.
 fn frame_color_info(src: &AVFrame) -> ColorInfo {
     ColorInfo {
         matrix: match src.colorspace {
@@ -881,6 +901,7 @@ fn frame_color_info(src: &AVFrame) -> ColorInfo {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Mengonversi `AVFrame` software menjadi `VideoFrame` dengan layout `Nv12` atau `P010`.
 fn extract_video_frame(
     src: &AVFrame,
     pts: f64,
@@ -990,6 +1011,7 @@ fn extract_video_frame(
     })
 }
 
+/// Loop utama thread decoder audio yang mendekode paket dan mengisi `AudioRing`.
 #[allow(clippy::too_many_arguments)]
 fn audio_decode_loop(
     rx: Receiver<DecPacket>,
@@ -1066,6 +1088,7 @@ fn audio_decode_loop(
     }
 }
 
+/// Mengambil semua frame audio yang siap, melakukan resample, dan menulis ke `AudioRing`.
 #[allow(clippy::too_many_arguments)]
 fn drain_audio_frames(
     ctx: &mut AVCodecContext,
@@ -1107,8 +1130,11 @@ fn drain_audio_frames(
             *silent_until = None;
         }
 
+        // Normalisasi layout channel UNSPEC pada frame; jika tidak, SwrContext
+        // yang diinisialisasi dengan layout bawaan menolak setiap frame dengan INPUT_CHANGED.
         if frame.ch_layout().order == ffi::AV_CHANNEL_ORDER_UNSPEC || frame.ch_layout().nb_channels <= 0 {
-            let ch = frame.ch_layout().nb_channels.max(out_channels as i32);
+            let nb = frame.ch_layout().nb_channels;
+            let ch = if nb > 0 { nb } else { out_channels as i32 };
             unsafe {
                 let raw = frame.as_mut_ptr();
                 ffi::av_channel_layout_uninit(&mut (*raw).ch_layout);

@@ -1,14 +1,15 @@
-//! Adobe/Resolve `.cube` 3D LUT parser.
+//! Parser LUT 3D `.cube` untuk format Adobe/Resolve.
 
 use anyhow::{anyhow, bail, Result};
 
 pub struct Lut3d {
     pub size: u32,
-    /// RGB triplets, red varies fastest (matches .cube ordering and a
-    /// 3D texture laid out x = r, y = g, z = b).
+    /// Triplet RGB dengan komponen merah paling cepat berubah (sesuai urutan `.cube`
+    /// dan tata letak tekstur 3D x = r, y = g, z = b).
     pub data: Vec<[f32; 3]>,
 }
 
+/// Mem-parsing teks file `.cube` menjadi struktur `Lut3d` yang tervalidasi.
 pub fn parse_cube(src: &str) -> Result<Lut3d> {
     let mut size = 0u32;
     let mut dmin = [0.0f32; 3];
@@ -55,6 +56,7 @@ pub fn parse_cube(src: &str) -> Result<Lut3d> {
 }
 
 impl Lut3d {
+    /// Membuat LUT 3D identitas berukuran `size` tanpa perubahan warna.
     pub fn identity(size: u32) -> Self {
         let mut data = Vec::with_capacity((size * size * size) as usize);
         let s = (size - 1) as f32;
@@ -68,7 +70,7 @@ impl Lut3d {
         Self { size, data }
     }
 
-    /// RGBA16F texel bytes.
+    /// Mengonversi data LUT menjadi byte texel RGBA16F untuk diunggah ke GPU.
     pub fn to_rgba16f(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.data.len() * 8);
         for px in &self.data {
@@ -83,6 +85,7 @@ impl Lut3d {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Memverifikasi parsing LUT `.cube` berukuran kecil dan konversi RGBA16F.
     #[test]
     fn parse_small() {
         let mut s = String::from("TITLE \"t\"\nLUT_3D_SIZE 2\n");

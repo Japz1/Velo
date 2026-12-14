@@ -168,12 +168,12 @@ pub struct Config {
     pub buttons: Buttons,
     pub video: Video,
     pub subtitle: Subtitle,
-    /// action name -> list of key chords
+    /// nama aksi -> daftar kombinasi tombol
     pub keys: BTreeMap<String, Vec<String>>,
 }
 
 impl Config {
-    /// Parse a TOML string, filling missing keys from the built-in defaults.
+    /// Mengurai string TOML dan mengisi kunci yang hilang dari konfigurasi bawaan.
     pub fn parse(s: &str) -> Result<Self, toml::de::Error> {
         let mut cfg: Config = toml::from_str(s)?;
         let defaults: Config = toml::from_str(DEFAULT_CONFIG).unwrap_or_default();
@@ -183,12 +183,13 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Mengembalikan konfigurasi bawaan yang tertanam di dalam biner.
     pub fn builtin() -> Self {
         Self::parse(DEFAULT_CONFIG).expect("built-in config.default.toml must parse")
     }
 
-    /// `%APPDATA%\Velo\config.toml`, or `config.toml` next to the
-    /// executable when that file exists (portable mode).
+    /// Mengembalikan `%APPDATA%\Velo\config.toml`, atau `config.toml` di sebelah
+    /// executable jika file tersebut ada (mode portabel).
     pub fn default_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
@@ -204,7 +205,7 @@ impl Config {
         base.join("Velo").join("config.toml")
     }
 
-    /// Load from disk, creating the file from the template on first run.
+    /// Memuat konfigurasi dari disk, atau membuat file dari templat pada pemakaian pertama.
     pub fn load_or_create(path: &Path) -> Self {
         if !path.exists() {
             if let Some(dir) = path.parent() {
@@ -225,7 +226,7 @@ impl Config {
     }
 }
 
-/// Parse "#RRGGBB" or "#RRGGBBAA" into RGBA bytes.
+/// Mengurai warna heksadesimal "#RRGGBB" atau "#RRGGBBAA" menjadi byte RGBA.
 pub fn parse_hex_color(s: &str) -> Option<[u8; 4]> {
     let s = s.trim().trim_start_matches('#');
     let p = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok();

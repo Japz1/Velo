@@ -3,7 +3,7 @@
   <h1>Velo</h1>
   <p><strong>Fast, Lightweight Windows 11 Media Player in Rust</strong></p>
 
-  ![Version](https://img.shields.io/badge/Version-1.1.0-FF6B00?style=flat-square)
+  ![Version](https://img.shields.io/badge/Version-1.0.0-FF6B00?style=flat-square)
   ![Platform](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white)
   ![Rust](https://img.shields.io/badge/Rust-2021%20Edition-CE422B?style=flat-square&logo=rust&logoColor=white)
   ![GPU](https://img.shields.io/badge/GPU-DirectX%2012%20%2B%20D3D11VA-76B900?style=flat-square)
@@ -137,7 +137,7 @@ rust-win11-player/
 
 ## Maintaining & Contributing
 
-Maintained by the repository owner. Contributions are welcome:
+Maintained by **VDayoh**. Contributions are welcome:
 
 1. Fork the repository and create a branch from `main` (`git checkout -b feat/your-change`).
 2. Keep real-time hot paths (audio callback, decode loops, render pass) free of per-frame heap allocations and blocking locks.

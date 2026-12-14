@@ -1,5 +1,5 @@
-//! Windows 11 native integration: DWM Mica/Acrylic/Tabbed backdrop,
-//! dark titlebar, rounded corners, display-sleep inhibition, and DXGI HDR check.
+//! Integrasi native Windows 11: backdrop DWM Mica/Acrylic/Tabbed,
+//! bilah judul gelap, sudut membulat, pencegahan tidur layar, dan pemeriksaan HDR DXGI.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
@@ -23,6 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
+/// Mengambil handle jendela Win32 (`HWND`) dari jendela winit.
 pub fn hwnd_of(window: &Window) -> Option<HWND> {
     let h = window.window_handle().ok()?;
     match h.as_raw() {
@@ -31,6 +32,7 @@ pub fn hwnd_of(window: &Window) -> Option<HWND> {
     }
 }
 
+/// Menerapkan atribut DWM Windows 11 seperti backdrop, mode gelap, sudut membulat, dan ikon jendela.
 pub fn apply_dwm(window: &Window, backdrop: &str, dark_mode: bool, rounded: bool) {
     let Some(hwnd) = hwnd_of(window) else { return };
     unsafe {
@@ -64,7 +66,7 @@ pub fn apply_dwm(window: &Window, backdrop: &str, dark_mode: bool, rounded: bool
             std::mem::size_of_val(&corner) as u32,
         );
 
-        // Apply embedded .exe resource icon (winresource assigns id 1) to titlebar & taskbar.
+        // Terapkan ikon resource .exe tertanam (winresource menetapkan id 1) ke bilah judul dan taskbar.
         if let Ok(hmod) = GetModuleHandleW(None) {
             #[allow(clippy::manual_dangling_ptr)]
             if let Ok(hicon) = LoadImageW(
@@ -83,7 +85,7 @@ pub fn apply_dwm(window: &Window, backdrop: &str, dark_mode: bool, rounded: bool
     let _ = DWMWCP_DEFAULT;
 }
 
-/// Toggle DWM rounded corners off in fullscreen so borderless fullscreen fills every corner.
+/// Mematikan sudut membulat DWM saat layar penuh agar tampilan mengisi seluruh sudut layar.
 pub fn set_fullscreen_corners(window: &Window, fullscreen: bool, rounded: bool) {
     let Some(hwnd) = hwnd_of(window) else { return };
     let corner = if !fullscreen && rounded { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
@@ -99,8 +101,8 @@ pub fn set_fullscreen_corners(window: &Window, fullscreen: bool, rounded: bool) 
 
 static HIGH_RES_TIMER: AtomicBool = AtomicBool::new(false);
 
-/// Prevent Windows from turning off the display and enable 1 ms OS timer resolution
-/// for jitter-free 24/60fps frame pacing while video is actively playing.
+/// Mencegah Windows mematikan layar dan mengaktifkan resolusi timer OS 1 ms
+/// agar pacing frame 24/60fps tetap stabil saat video diputar.
 pub fn inhibit_sleep(playing: bool) {
     unsafe {
         if playing {
@@ -117,7 +119,7 @@ pub fn inhibit_sleep(playing: bool) {
     }
 }
 
-/// Returns true if any active DXGI output has HDR (BT.2020 PQ) enabled.
+/// Mengembalikan `true` jika ada output DXGI aktif yang mengaktifkan HDR (BT.2020 PQ).
 pub fn monitor_supports_hdr() -> bool {
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
@@ -142,7 +144,7 @@ pub fn monitor_supports_hdr() -> bool {
     }
 }
 
-/// Show a native Windows error dialog (used when fatal startup errors occur without a console).
+/// Menampilkan dialog error native Windows saat terjadi kegagalan startup tanpa konsol.
 pub fn show_error_box(title: &str, msg: &str) {
     let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let m: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();

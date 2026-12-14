@@ -1,6 +1,6 @@
-//! Subtitle engine: SRT / WebVTT / ASS parsers, external file auto-loader,
-//! embedded (MKV/MP4) text packet decoding and a thread-safe track store
-//! with a real-time `sub_offset_ms`.
+//! Mesin subtitle: parser SRT / WebVTT / ASS, pemuat otomatis file eksternal,
+//! dekode paket teks tertanam (MKV/MP4), dan penyimpan track thread-safe
+//! dengan `sub_offset_ms` waktu nyata.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -16,7 +16,7 @@ pub struct Cue {
 pub struct Track {
     pub name: String,
     pub source: TrackSource,
-    /// Sorted by start time.
+    /// Diurutkan berdasarkan waktu mulai.
     pub cues: Vec<Cue>,
 }
 
@@ -25,14 +25,15 @@ pub enum TrackSource {
     #[default]
     None,
     External(PathBuf),
-    /// Embedded stream index inside the container.
+    /// Indeks stream tertanam di dalam container.
     Embedded(usize),
 }
 
 impl Track {
+    /// Menyisipkan cue ke dalam track secara terurut dan melewati duplikat setelah seek.
     pub fn insert(&mut self, cue: Cue) {
-        // Embedded packets arrive mostly in order; keep the vec sorted and
-        // skip duplicates produced by re-demuxing after a seek.
+        // Paket tertanam umumnya datang berurutan; jaga vec tetap terurut dan
+        // lewati duplikat akibat demux ulang setelah seek.
         let pos = self.cues.partition_point(|c| c.start < cue.start);
         if self.cues[pos..]
             .iter()
@@ -44,9 +45,9 @@ impl Track {
         self.cues.insert(pos, cue);
     }
 
-    /// All cues visible at time `t` (seconds), already offset-corrected.
+    /// Mengembalikan semua cue yang aktif pada waktu `t` (detik) setelah koreksi offset.
     pub fn active(&self, t: f64) -> Vec<&Cue> {
-        // Cues may overlap; scan back from the partition point.
+        // Cue bisa saling tumpang tindih; pindai mundur dari titik partisi.
         let end = self.cues.partition_point(|c| c.start <= t);
         let mut out: Vec<&Cue> = self.cues[..end]
             .iter()
@@ -59,25 +60,27 @@ impl Track {
     }
 }
 
-/// Shared subtitle state used by the demuxer (writer) and renderer (reader).
+/// State subtitle bersama yang dipakai demuxer (penulis) dan renderer (pembaca).
 #[derive(Default)]
 pub struct SubtitleState {
     pub tracks: Vec<Track>,
-    /// Index into `tracks`; `None` disables subtitles.
+    /// Indeks ke `tracks`; `None` menonaktifkan subtitle.
     pub selected: Option<usize>,
-    /// Positive delays subtitles (they appear later).
+    /// Nilai positif menunda subtitle agar muncul lebih lambat.
     pub offset_ms: i64,
 }
 
 pub type SharedSubs = Arc<RwLock<SubtitleState>>;
 
 impl SubtitleState {
+    /// Menghapus seluruh track serta mereset pilihan dan offset subtitle.
     pub fn clear(&mut self) {
         self.tracks.clear();
         self.selected = None;
         self.offset_ms = 0;
     }
 
+    /// Menambahkan track baru dan mengaktifkannya jika `select` bernilai true atau belum ada yang terpilih.
     pub fn add_track(&mut self, track: Track, select: bool) -> usize {
         self.tracks.push(track);
         let idx = self.tracks.len() - 1;
@@ -87,13 +90,14 @@ impl SubtitleState {
         idx
     }
 
+    /// Mencari track subtitle tertanam yang cocok dengan `stream_index`.
     pub fn embedded_track_mut(&mut self, stream_index: usize) -> Option<&mut Track> {
         self.tracks
             .iter_mut()
             .find(|t| t.source == TrackSource::Embedded(stream_index))
     }
 
-    /// Cycle: track 0 -> 1 -> ... -> off -> track 0.
+    /// Menggilir pilihan track: track 0 -> 1 -> ... -> mati -> track 0.
     pub fn cycle(&mut self) {
         self.selected = match self.selected {
             None if !self.tracks.is_empty() => Some(0),
@@ -102,6 +106,7 @@ impl SubtitleState {
         };
     }
 
+    /// Mengambil daftar teks subtitle yang aktif pada `media_time` saat ini.
     pub fn current_text(&self, media_time: f64) -> Vec<String> {
         let Some(track) = self.selected.and_then(|i| self.tracks.get(i)) else {
             return Vec::new();
@@ -110,6 +115,7 @@ impl SubtitleState {
         track.active(t).into_iter().map(|c| c.text.clone()).collect()
     }
 
+    /// Mengembalikan nama track yang sedang aktif, atau `"Off"` jika nonaktif.
     pub fn selected_name(&self) -> String {
         self.selected
             .and_then(|i| self.tracks.get(i))
@@ -120,8 +126,9 @@ impl SubtitleState {
 
 // ---------------------------------------------------------------- parsing --
 
+/// Mengurai string timestamp SRT, WebVTT, atau ASS menjadi detik.
 fn parse_timestamp(s: &str) -> Option<f64> {
-    // Accepts HH:MM:SS,mmm  HH:MM:SS.mmm  MM:SS.mmm  H:MM:SS.cc (ASS)
+    // Menerima format HH:MM:SS,mmm  HH:MM:SS.mmm  MM:SS.mmm  H:MM:SS.cc (ASS)
     let s = s.trim().replace(',', ".");
     let parts: Vec<&str> = s.split(':').collect();
     let (h, m, sec) = match parts.len() {
@@ -133,7 +140,7 @@ fn parse_timestamp(s: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + sec)
 }
 
-/// Remove HTML-like tags (<i>, <b>, <font ...>) and ASS override blocks.
+/// Menghapus tag mirip HTML (`<i>`, `<b>`, `<font ...>`) dan blok override ASS.
 pub fn strip_markup(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut depth_angle = false;
@@ -159,20 +166,23 @@ pub fn strip_markup(s: &str) -> String {
         .to_string()
 }
 
+/// Mengurai isi file subtitle berformat SRT menjadi daftar cue.
 pub fn parse_srt(src: &str) -> Vec<Cue> {
     parse_blocks(src, false)
 }
 
+/// Mengurai isi file subtitle berformat WebVTT menjadi daftar cue.
 pub fn parse_vtt(src: &str) -> Vec<Cue> {
     parse_blocks(src, true)
 }
 
+/// Mengurai blok teks SRT atau WebVTT menjadi daftar cue yang terurut.
 fn parse_blocks(src: &str, vtt: bool) -> Vec<Cue> {
     let src = src.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
     for block in src.split("\n\n") {
         let mut lines = block.lines().map(str::trim_end).filter(|l| !l.is_empty()).peekable();
-        // Skip index line / cue identifier / WEBVTT header / NOTE / STYLE.
+        // Lewati baris indeks / pengenal cue / header WEBVTT / NOTE / STYLE.
         let mut timing = None;
         for l in lines.by_ref() {
             if l.contains("-->") {
@@ -186,7 +196,7 @@ fn parse_blocks(src: &str, vtt: bool) -> Vec<Cue> {
         let Some(timing) = timing else { continue };
         let mut it = timing.split("-->");
         let start = it.next().and_then(parse_timestamp);
-        // VTT settings follow the end timestamp after a space.
+        // Pengaturan VTT mengikuti timestamp akhir setelah spasi.
         let end = it
             .next()
             .and_then(|e| e.split_whitespace().next())
@@ -202,8 +212,8 @@ fn parse_blocks(src: &str, vtt: bool) -> Vec<Cue> {
     cues
 }
 
-/// Parse `[Events]` Dialogue lines from an .ass/.ssa script. Styling and
-/// animation tags are stripped; text renders with the configured style.
+/// Mengurai baris Dialogue `[Events]` dari skrip .ass/.ssa.
+/// Tag gaya dan animasi dihapus agar teks dirender memakai gaya bawaan.
 pub fn parse_ass(src: &str) -> Vec<Cue> {
     let src = src.trim_start_matches('\u{feff}');
     let mut format: Vec<String> = Vec::new();
@@ -245,6 +255,7 @@ pub fn parse_ass(src: &str) -> Vec<Cue> {
     cues
 }
 
+/// Memuat dan mengurai file subtitle eksternal (`.srt`, `.vtt`, `.ass`, `.ssa`).
 pub fn load_file(path: &Path) -> Option<Track> {
     let bytes = std::fs::read(path).ok()?;
     let text = decode_text(&bytes);
@@ -262,7 +273,7 @@ pub fn load_file(path: &Path) -> Option<Track> {
     })
 }
 
-/// UTF-8 / UTF-16 (BOM) decoding with a Windows-1252 fallback.
+/// Mendekode byte menjadi string dengan dukungan UTF-8, UTF-16 (BOM), dan fallback Windows-1252.
 fn decode_text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let le = bytes[0] == 0xFF;
@@ -280,7 +291,7 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Find subtitle files next to `video` whose stem starts with the video stem
+/// Mencari file subtitle di sebelah `video` yang awalan namanya cocok dengan stem video
 /// (`movie.srt`, `movie.en.srt`, `movie.English.ass`, ...).
 pub fn autoload(video: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(stem)) = (video.parent(), video.file_stem()) else {
@@ -306,7 +317,7 @@ pub fn autoload(video: &Path) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default();
-    // Exact-stem match first.
+    // Utamakan kecocokan stem persis terlebih dahulu.
     found.sort_by_key(|p| {
         let exact = p.file_stem().map(|s| s.to_string_lossy().to_lowercase() == stem).unwrap_or(false);
         (!exact, p.clone())
@@ -314,8 +325,8 @@ pub fn autoload(video: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Decode the payload of an embedded text subtitle packet.
-/// `codec` is the FFmpeg codec name (subrip, ass, ssa, mov_text, webvtt, text).
+/// Mendekode payload paket subtitle teks tertanam.
+/// `codec` adalah nama codec FFmpeg (`subrip`, `ass`, `ssa`, `mov_text`, `webvtt`, `text`).
 pub fn decode_packet_text(codec: &str, data: &[u8]) -> Option<String> {
     let text = match codec {
         "mov_text" | "tx3g" => {
@@ -327,7 +338,7 @@ pub fn decode_packet_text(codec: &str, data: &[u8]) -> Option<String> {
             String::from_utf8_lossy(body).into_owned()
         }
         "ass" | "ssa" => {
-            // Matroska ASS packets: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+            // Paket ASS Matroska: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
             let s = String::from_utf8_lossy(data);
             let s = s.strip_prefix("Dialogue:").unwrap_or(&s).to_string();
             s.splitn(9, ',').nth(8).unwrap_or("").to_string()
@@ -338,6 +349,7 @@ pub fn decode_packet_text(codec: &str, data: &[u8]) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+/// Memeriksa apakah nama codec FFmpeg termasuk format subtitle teks.
 pub fn is_text_codec(codec: &str) -> bool {
     matches!(codec, "subrip" | "srt" | "ass" | "ssa" | "mov_text" | "webvtt" | "text" | "tx3g")
 }
