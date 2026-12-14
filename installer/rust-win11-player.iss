@@ -1,8 +1,8 @@
-#define MyAppName "rust-win11-player"
+#define MyAppName "Velo"
 #define MyAppVersion "0.1.0"
-#define MyAppPublisher "rust-win11-player"
-#define MyAppExeName "rust-win11-player.exe"
-#define MyProgId "rust-win11-player.media"
+#define MyAppPublisher "Velo"
+#define MyAppExeName "Velo.exe"
+#define MyProgId "Velo.media"
 
 [Setup]
 AppId={{8D42E63F-64A9-4F08-B8A1-73E0511C9D21}
@@ -17,7 +17,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
-OutputBaseFilename=rust-win11-player-setup-win64
+OutputBaseFilename=Velo-setup-win64
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -33,12 +33,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\rust-win11-player\rust-win11-player.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\rust-win11-player\avcodec-62.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\rust-win11-player\avformat-62.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\rust-win11-player\avutil-60.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\rust-win11-player\swresample-6.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\rust-win11-player\swscale-9.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Velo\Velo.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Velo\avcodec-62.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Velo\avformat-62.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Velo\avutil-60.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Velo\swresample-6.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Velo\swscale-9.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

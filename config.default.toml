@@ -1,4 +1,4 @@
-# rust-win11-player configuration
+# Velo configuration
 # Edit while the player runs: the player reloads this file on save (hot-reload).
 
 [general]
@@ -11,6 +11,7 @@ seek_large = 60.0            # Up/Down
 osd_timeout_ms = 2500        # HUD auto-hide delay
 resume_paused = false
 always_on_top = false
+auto_replay = false
 
 [theme]
 accent = "#0078D4"
@@ -79,6 +80,7 @@ speed_reset = ["Backspace"]
 frame_step = ["Period"]
 frame_back = ["Comma"]
 ab_repeat = ["R"]
+toggle_auto_replay = ["Ctrl+L"]
 skip_intro = ["S"]
 skip_outro = ["Shift+S"]
 next_chapter = ["PageUp"]

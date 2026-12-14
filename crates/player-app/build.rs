@@ -3,7 +3,7 @@ fn main() {
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("../../assets/icon.ico");
-        res.set("ProductName", "rust-win11-player");
+        res.set("ProductName", "Velo");
         res.set("FileDescription", "Windows 11 High-Performance Video Player");
         res.compile().expect("embed Windows icon resource");
     }

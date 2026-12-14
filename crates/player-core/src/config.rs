@@ -16,6 +16,7 @@ pub struct General {
     pub osd_timeout_ms: u64,
     pub resume_paused: bool,
     pub always_on_top: bool,
+    pub auto_replay: bool,
 }
 
 impl Default for General {
@@ -30,6 +31,7 @@ impl Default for General {
             osd_timeout_ms: 2500,
             resume_paused: false,
             always_on_top: false,
+            auto_replay: false,
         }
     }
 }
@@ -185,7 +187,7 @@ impl Config {
         Self::parse(DEFAULT_CONFIG).expect("built-in config.default.toml must parse")
     }
 
-    /// `%APPDATA%\rust-win11-player\config.toml`, or `config.toml` next to the
+    /// `%APPDATA%\Velo\config.toml`, or `config.toml` next to the
     /// executable when that file exists (portable mode).
     pub fn default_path() -> PathBuf {
         if let Ok(exe) = std::env::current_exe() {
@@ -199,7 +201,7 @@ impl Config {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        base.join("rust-win11-player").join("config.toml")
+        base.join("Velo").join("config.toml")
     }
 
     /// Load from disk, creating the file from the template on first run.

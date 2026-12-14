@@ -63,6 +63,7 @@ pub enum UiAction {
     FrameStep,
     FrameBack,
     AbRepeat,
+    ToggleAutoReplay,
     SkipIntro,
     SkipOutro,
     NextChapter,
@@ -160,6 +161,7 @@ pub fn action_from_name(name: &str, cfg: &Config) -> Option<UiAction> {
         "frame_step" => UiAction::FrameStep,
         "frame_back" => UiAction::FrameBack,
         "ab_repeat" => UiAction::AbRepeat,
+        "toggle_auto_replay" => UiAction::ToggleAutoReplay,
         "skip_intro" => UiAction::SkipIntro,
         "skip_outro" => UiAction::SkipOutro,
         "next_chapter" => UiAction::NextChapter,
@@ -252,6 +254,7 @@ pub struct UiSnapshot<'a> {
     pub muted: bool,
     pub speed: f64,
     pub ab: AbRepeat,
+    pub auto_replay: bool,
     pub transform: Transform,
     pub scaler: &'a str,
     pub sharpness: f32,
@@ -580,11 +583,12 @@ impl UiState {
                                 if b.ab_repeat || b.rotate || b.flip {
                                     let tools_active = self.show_tools
                                         || !matches!(snap.ab, AbRepeat::Off)
+                                        || snap.auto_replay
                                         || snap.transform.rotation != 0
                                         || snap.transform.flip_h
                                         || snap.transform.flip_v;
                                     if icon_btn(ui, ic::WRENCH, tools_active, accent, accent_fg, fg)
-                                        .on_hover_text("Tools: A-B Repeat, Rotate, Flip")
+                                        .on_hover_text("Tools: Auto Replay, A-B Repeat, Rotate, Flip")
                                         .clicked()
                                     {
                                         self.show_tools = !self.show_tools;
@@ -625,6 +629,20 @@ impl UiState {
                                 });
                             });
                             ui.separator();
+                            if tool_row_btn(
+                                ui,
+                                ic::REPEAT,
+                                if snap.auto_replay { "Auto Replay: On" } else { "Auto Replay: Off" },
+                                "Ctrl+L",
+                                snap.auto_replay,
+                                accent,
+                                accent_fg,
+                                fg,
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::ToggleAutoReplay);
+                            }
                             let ab_on = !matches!(snap.ab, AbRepeat::Off);
                             if tool_row_btn(ui, ic::REPEAT, &snap.ab.label(), "R", ab_on, accent, accent_fg, fg).clicked() {
                                 actions.push(UiAction::AbRepeat);
@@ -832,7 +850,7 @@ impl UiState {
                             let icon_col = if snap.file_hovered { accent } else { muted_fg };
                             ui.label(RichText::new(icon).size(42.0).color(icon_col));
                             ui.add_space(8.0);
-                            ui.label(RichText::new("rust-win11-player").size(20.0).strong().color(fg));
+                            ui.label(RichText::new("Velo").size(20.0).strong().color(fg));
                             ui.add_space(4.0);
                             let sub = if snap.file_hovered {
                                 "Release to play media or load subtitle / LUT"
@@ -974,6 +992,10 @@ impl UiState {
                                     }
                                     if ui.button("Reset A-B").clicked() && !matches!(snap.ab, AbRepeat::Off) {
                                         actions.push(UiAction::AbRepeat);
+                                    }
+                                    let label = if snap.auto_replay { "Auto Replay: On" } else { "Auto Replay: Off" };
+                                    if ui.selectable_label(snap.auto_replay, label).clicked() {
+                                        actions.push(UiAction::ToggleAutoReplay);
                                     }
                                 });
                             }

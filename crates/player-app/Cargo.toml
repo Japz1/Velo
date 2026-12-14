@@ -5,7 +5,7 @@ edition.workspace = true
 description = "Windows 11 high-performance video player"
 
 [[bin]]
-name = "rust-win11-player"
+name = "Velo"
 path = "src/main.rs"
 
 [dependencies]

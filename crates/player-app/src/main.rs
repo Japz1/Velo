@@ -135,7 +135,7 @@ impl PlayerApp {
             file_hovered: false,
             needs_redraw: true,
             cursor_pos: winit::dpi::PhysicalPosition::new(0.0, 0.0),
-            window_title: "rust-win11-player".into(),
+            window_title: "Velo".into(),
         }
     }
 
@@ -275,10 +275,10 @@ impl PlayerApp {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "rust-win11-player".into());
+                    .unwrap_or_else(|| "Velo".into());
                 self.window_title = name.clone();
                 if let Some(w) = &self.window {
-                    w.set_title(&format!("{name} - rust-win11-player"));
+                    w.set_title(&format!("{name} - Velo"));
                 }
                 self.session = Some(sess);
                 self.ui.poke();
@@ -383,6 +383,15 @@ impl PlayerApp {
             UiAction::AbRepeat => {
                 self.ab.cycle(self.clock.get());
                 self.ui.toast(self.ab.label());
+            }
+            UiAction::ToggleAutoReplay => {
+                self.cfg.general.auto_replay = !self.cfg.general.auto_replay;
+                let msg = if self.cfg.general.auto_replay {
+                    "Auto Replay: On"
+                } else {
+                    "Auto Replay: Off"
+                };
+                self.ui.toast(msg);
             }
             UiAction::SkipIntro => {
                 let target = skip_intro_target(
@@ -732,7 +741,11 @@ impl PlayerApp {
             && self.cached_info.has_audio
             && self.audio_shared.eof_serial.load(Ordering::Acquire) == cur_serial;
         if (self.video_eof && self.pending_frames.is_empty()) || audio_eof {
-            if self.playlist.next().is_some() {
+            if self.cfg.general.auto_replay {
+                self.seek_to(0.0);
+                self.clock.set_paused(false);
+                win11::inhibit_sleep(true);
+            } else if self.playlist.next().is_some() {
                 self.open_current();
             } else {
                 self.clock.set_paused(true);
@@ -768,6 +781,7 @@ impl PlayerApp {
             muted: self.audio_shared.muted.load(Ordering::Relaxed),
             speed: self.clock.speed(),
             ab: self.ab,
+            auto_replay: self.cfg.general.auto_replay,
             transform: renderer.settings.transform,
             scaler: renderer.settings.scaler.name(),
             sharpness: renderer.settings.sharpness,
@@ -858,7 +872,7 @@ impl ApplicationHandler for PlayerApp {
             return;
         }
         let attrs = WindowAttributes::default()
-            .with_title("rust-win11-player")
+            .with_title("Velo")
             .with_decorations(false)
             .with_visible(false)
             .with_min_inner_size(LogicalSize::new(420.0, 300.0))
@@ -866,7 +880,7 @@ impl ApplicationHandler for PlayerApp {
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
-                win11::show_error_box("rust-win11-player", &format!("Failed to create window:\n{e}"));
+                win11::show_error_box("Velo", &format!("Failed to create window:\n{e}"));
                 event_loop.exit();
                 return;
             }
@@ -892,7 +906,7 @@ impl ApplicationHandler for PlayerApp {
             Ok(r) => r,
             Err(e) => {
                 win11::show_error_box(
-                    "rust-win11-player — GPU Error",
+                    "Velo: GPU Error",
                     &format!("DirectX 12 GPU initialization failed:\n{e:#}\n\nMake sure your GPU drivers support DirectX 12."),
                 );
                 event_loop.exit();
