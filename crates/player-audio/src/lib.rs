@@ -195,6 +195,11 @@ impl Engine {
         }
         let need = want_samples - cur_samples;
         let was_empty = self.fifo.is_empty() && self.wsola.out.is_empty();
+        // Tunggu cadangan minimal ~50 ms sebelum mulai menarik agar chunk audio besar (.AVI) tidak langsung underrun.
+        let prebuf = (self.rate as usize * self.ch) / 20;
+        if was_empty && !self.ring.eof_for(expected) && self.ring.available() < prebuf {
+            return;
+        }
         let (_n, anchor) = self.ring.pop_into(need, |s| self.fifo.push_back(s));
         if let Some((ser, pts)) = anchor {
             if ser != self.serial {

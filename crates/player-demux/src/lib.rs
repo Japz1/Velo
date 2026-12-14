@@ -1133,7 +1133,8 @@ fn drain_audio_frames(
         // Normalisasi layout channel UNSPEC pada frame; jika tidak, SwrContext
         // yang diinisialisasi dengan layout bawaan menolak setiap frame dengan INPUT_CHANGED.
         if frame.ch_layout().order == ffi::AV_CHANNEL_ORDER_UNSPEC || frame.ch_layout().nb_channels <= 0 {
-            let ch = frame.ch_layout().nb_channels.max(out_channels as i32);
+            let nb = frame.ch_layout().nb_channels;
+            let ch = if nb > 0 { nb } else { out_channels as i32 };
             unsafe {
                 let raw = frame.as_mut_ptr();
                 ffi::av_channel_layout_uninit(&mut (*raw).ch_layout);
