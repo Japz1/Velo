@@ -95,7 +95,9 @@ impl AudioRing {
             return Some(0);
         }
         // Record PTS anchor at the start of a fresh segment or when empty.
-        if used == 0 || self.pts_dirty.swap(false, Ordering::AcqRel) {
+        // Always consume `pts_dirty` so a second push while `used > 0` does not overwrite the anchor.
+        let dirty = self.pts_dirty.swap(false, Ordering::AcqRel);
+        if used == 0 || dirty {
             self.pts_sample_pos.store(w, Ordering::Relaxed);
             self.pts_bits.store(pts.to_bits(), Ordering::Release);
         }
@@ -152,5 +154,13 @@ mod tests {
         // Stale serial rejected:
         ring.reset(2);
         assert_eq!(ring.push(1, 0.0, &[1.0]), None);
+        // Pushing twice after reset(2) before popping must preserve the first push's PTS anchor.
+        assert_eq!(ring.push(2, 30.0, &[0.1, 0.2]), Some(2));
+        assert_eq!(ring.push(2, 30.5, &[0.3, 0.4]), Some(2));
+        let mut out2 = Vec::new();
+        let (n2, anchor2) = ring.pop_into(4, |s| out2.push(s));
+        assert_eq!(n2, 4);
+        assert_eq!(anchor2, Some((2, 30.0)));
+        assert_eq!(out2, vec![0.1, 0.2, 0.3, 0.4]);
     }
 }

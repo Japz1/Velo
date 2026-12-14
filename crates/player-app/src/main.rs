@@ -293,7 +293,8 @@ impl PlayerApp {
     fn seek_to(&mut self, target: f64) {
         let Some(sess) = &self.session else { return };
         let dur = self.cached_info.duration;
-        let target = if dur > 0.0 { target.clamp(0.0, dur) } else { target.max(0.0) };
+        let max_seek = if dur > 0.25 { dur - 0.08 } else { dur };
+        let target = if dur > 0.0 { target.clamp(0.0, max_seek) } else { target.max(0.0) };
         let new_serial = sess.seek(target);
         self.audio_shared.serial.store(new_serial, Ordering::Release);
         if let Some(a) = &self.audio {
@@ -644,7 +645,7 @@ impl PlayerApp {
         let Some(sess) = &self.session else { return };
         let cur_serial = sess.serial.load(Ordering::Acquire);
         let pool = sess.pool.clone();
-        while self.pending_frames.len() < 4 {
+        while self.pending_frames.len() < 3 {
             let Ok(msg) = sess.video_rx.try_recv() else { break };
             match msg {
                 VideoMsg::Frame(f) => {

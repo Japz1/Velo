@@ -38,7 +38,7 @@ const AUDIO_PKT_CAP: usize = 256;
 /// Byte budget for demuxer packet overflow buffers (24 MB total across 4K/8K bursts).
 const MAX_OVERFLOW_BYTES: usize = 24 * 1024 * 1024;
 /// Decoded video frame queue capacity.
-pub const VIDEO_FRAME_CAP: usize = 6;
+pub const VIDEO_FRAME_CAP: usize = 4;
 
 /// Reusable plane buffer pool for software-decoded frames.
 #[derive(Clone, Default)]
@@ -511,10 +511,16 @@ fn demux_loop(
                     }
                     let silent = if target > 0.25 { Some(target) } else { None };
                     if v_idx.is_some() {
-                        let _ = v_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: silent });
+                        let msg = DecPacket::Flush { serial: s, silent_until: silent };
+                        if let Err(crossbeam_channel::TrySendError::Full(m)) = v_pkt_tx.try_send(msg) {
+                            v_overflow.push_front(m);
+                        }
                     }
                     if a_idx.is_some() {
-                        let _ = a_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: silent });
+                        let msg = DecPacket::Flush { serial: s, silent_until: silent };
+                        if let Err(crossbeam_channel::TrySendError::Full(m)) = a_pkt_tx.try_send(msg) {
+                            a_overflow.push_front(m);
+                        }
                     }
                     eof_sent_for = None;
                     continue;
@@ -527,13 +533,19 @@ fn demux_loop(
                     let ts = (target_pts * ffi::AV_TIME_BASE as f64) as i64;
                     let _ = fmt.seek(-1, ts, ffi::AVSEEK_FLAG_BACKWARD as i32);
                     if v_idx.is_some() {
-                        let _ = v_pkt_tx.send(DecPacket::Flush {
+                        let msg = DecPacket::Flush {
                             serial: s,
                             silent_until: Some(target_pts),
-                        });
+                        };
+                        if let Err(crossbeam_channel::TrySendError::Full(m)) = v_pkt_tx.try_send(msg) {
+                            v_overflow.push_front(m);
+                        }
                     }
                     if a_idx.is_some() {
-                        let _ = a_pkt_tx.send(DecPacket::Flush { serial: s, silent_until: None });
+                        let msg = DecPacket::Flush { serial: s, silent_until: None };
+                        if let Err(crossbeam_channel::TrySendError::Full(m)) = a_pkt_tx.try_send(msg) {
+                            a_overflow.push_front(m);
+                        }
                     }
                     eof_sent_for = None;
                     continue;
@@ -760,7 +772,7 @@ fn drain_video_frames(
         let duration = if frame.duration > 0 { frame.duration as f64 * tb } else { 0.0 };
 
         if let Some(target) = *silent_until {
-            if pts + duration < target - 0.002 {
+            if pts + duration < target - 0.04 {
                 continue;
             }
             *silent_until = None;
@@ -990,7 +1002,7 @@ fn audio_decode_loop(
     quit: Arc<AtomicBool>,
 ) {
     let out_layout = AVChannelLayout::from_nb_channels(out_channels as i32);
-    let mut swr: Option<SwrContext> = None;
+    let mut swr: Option<(SwrContext, i32, i32, i32)> = None;
     let mut out_frame = AVFrame::new();
     let mut silent_until: Option<f64> = None;
 
@@ -1058,7 +1070,7 @@ fn audio_decode_loop(
 fn drain_audio_frames(
     ctx: &mut AVCodecContext,
     ring: &AudioRing,
-    swr: &mut Option<SwrContext>,
+    swr: &mut Option<(SwrContext, i32, i32, i32)>,
     out_frame: &mut AVFrame,
     out_layout: &AVChannelLayout,
     out_rate: u32,
@@ -1095,28 +1107,45 @@ fn drain_audio_frames(
             *silent_until = None;
         }
 
-        if swr.is_none() {
-            let in_layout = frame.ch_layout();
-            if let Ok(mut s) = SwrContext::new(
+        let in_rate = frame.sample_rate.max(8000);
+        let in_ch = frame.ch_layout().nb_channels;
+        let need_rebuild = match swr {
+            Some((_, fmt, rate, ch)) => *fmt != frame.format || *rate != in_rate || *ch != in_ch,
+            None => true,
+        };
+        if need_rebuild {
+            *swr = None;
+            let raw_layout = frame.ch_layout();
+            let fallback_layout;
+            let in_layout = if raw_layout.order == ffi::AV_CHANNEL_ORDER_UNSPEC || raw_layout.nb_channels <= 0 {
+                fallback_layout = AVChannelLayout::from_nb_channels(raw_layout.nb_channels.max(out_channels as i32));
+                &fallback_layout
+            } else {
+                &raw_layout
+            };
+            match SwrContext::new(
                 out_layout,
                 ffi::AV_SAMPLE_FMT_FLT,
                 out_rate as i32,
-                &in_layout,
+                in_layout,
                 frame.format,
-                frame.sample_rate.max(8000),
+                in_rate,
             ) {
-                if s.init().is_ok() {
-                    *swr = Some(s);
-                }
+                Ok(mut s) => match s.init() {
+                    Ok(()) => *swr = Some((s, frame.format, in_rate, in_ch)),
+                    Err(e) => log::warn!("SwrContext::init failed (fmt={}, rate={}, ch={}): {e}", frame.format, in_rate, in_ch),
+                },
+                Err(e) => log::warn!("SwrContext::new failed (fmt={}, rate={}, ch={}): {e}", frame.format, in_rate, in_ch),
             }
         }
-        let Some(swr_ctx) = swr.as_mut() else { continue };
+        let Some((swr_ctx, _, _, _)) = swr.as_mut() else { continue };
 
         unsafe { ffi::av_frame_unref(out_frame.as_mut_ptr()) };
         out_frame.set_ch_layout(**out_layout);
         out_frame.set_format(ffi::AV_SAMPLE_FMT_FLT);
         out_frame.set_sample_rate(out_rate as i32);
-        if swr_ctx.convert_frame(Some(&frame), out_frame).is_err() {
+        if let Err(e) = swr_ctx.convert_frame(Some(&frame), out_frame) {
+            log::warn!("swr convert_frame failed: {e}");
             continue;
         }
         let nb = out_frame.nb_samples.max(0) as usize;

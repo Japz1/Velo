@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::IDXGIResource1;
 
-const RING_SIZE: usize = 4;
+const RING_SIZE: usize = 16;
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 const HLSL_BLIT: &[u8] = b"
