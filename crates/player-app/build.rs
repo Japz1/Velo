@@ -7,7 +7,7 @@ fn main() {
         res.set("ProductName", "Velo");
         res.set("CompanyName", "VDayoh");
         res.set("LegalCopyright", "Copyright (c) 2026 VDayoh");
-        res.set("FileDescription", "Windows 11 High-Performance Video Player");
+        res.set("FileDescription", "Velo");
         res.compile().expect("embed Windows icon resource");
     }
 }
