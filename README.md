@@ -12,10 +12,6 @@
 
 **Velo** is a native Windows 11 media player built in Rust. It opens heavy videos, camera footage, and HDR movies instantaneously, keeps CPU and RAM usage low via direct GPU rendering, and runs 100% offline with zero ads or extra codec packs.
 
-<p align="center">
-  <img src="assets/screenshots/empty-state.png" alt="Velo Windows 11 Interface" width="820" />
-</p>
-
 ---
 
 ## Why Velo
