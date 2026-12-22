@@ -147,7 +147,11 @@ impl MediaSession {
         for (idx, st) in fmt.streams().iter().enumerate() {
             let par = st.codecpar();
             let kind = match par.codec_type {
-                ffi::AVMEDIA_TYPE_VIDEO => StreamKind::Video,
+                ffi::AVMEDIA_TYPE_VIDEO
+                    if (st.disposition & ffi::AV_DISPOSITION_ATTACHED_PIC as i32) == 0 =>
+                {
+                    StreamKind::Video
+                }
                 ffi::AVMEDIA_TYPE_AUDIO => StreamKind::Audio,
                 ffi::AVMEDIA_TYPE_SUBTITLE => StreamKind::Subtitle,
                 _ => continue,
@@ -355,9 +359,23 @@ impl Drop for MediaSession {
     }
 }
 
-/// Mencari indeks stream terbaik untuk tipe media `kind` di dalam container.
+/// Mencari indeks stream terbaik untuk tipe media `kind` di dalam container (mengabaikan cover art).
 fn find_best(fmt: &mut AVFormatContextInput, kind: ffi::AVMediaType) -> Option<usize> {
-    fmt.find_best_stream(kind).ok().flatten().map(|(idx, _)| idx)
+    if let Some((idx, _)) = fmt.find_best_stream(kind).ok().flatten() {
+        let attached = kind == ffi::AVMEDIA_TYPE_VIDEO
+            && (fmt.streams()[idx].disposition & ffi::AV_DISPOSITION_ATTACHED_PIC as i32) != 0;
+        if !attached {
+            return Some(idx);
+        }
+    }
+    if kind == ffi::AVMEDIA_TYPE_VIDEO {
+        return fmt.streams().iter().enumerate().find_map(|(i, st)| {
+            (st.codecpar().codec_type == ffi::AVMEDIA_TYPE_VIDEO
+                && (st.disposition & ffi::AV_DISPOSITION_ATTACHED_PIC as i32) == 0)
+                .then_some(i)
+        });
+    }
+    None
 }
 
 /// Mengonversi `AVRational` menjadi `f64`, mengembalikan `0.0` jika penyebut nol.

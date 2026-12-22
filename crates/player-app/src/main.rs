@@ -768,11 +768,13 @@ impl PlayerApp {
             pool.recycle(f);
         }
 
-        // Lanjutkan daftar putar secara otomatis di akhir file (video atau audio saja).
-        let audio_eof = !self.cached_info.has_video
-            && self.cached_info.has_audio
-            && self.audio_shared.eof_serial.load(Ordering::Acquire) == cur_serial;
-        if (self.video_eof && self.pending_frames.is_empty()) || audio_eof {
+        // Lanjutkan daftar putar secara otomatis saat semua stream aktif mencapai EOF.
+        let has_video = self.cached_info.has_video;
+        let has_audio = self.cached_info.has_audio && self.audio.is_some();
+        let video_done = !has_video || (self.video_eof && self.pending_frames.is_empty());
+        let audio_done =
+            !has_audio || self.audio_shared.eof_serial.load(Ordering::Acquire) == cur_serial;
+        if (has_video || has_audio) && video_done && audio_done {
             if self.cfg.general.auto_replay {
                 self.seek_to(0.0);
                 self.clock.set_paused(false);

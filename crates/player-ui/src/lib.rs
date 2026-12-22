@@ -374,12 +374,18 @@ impl UiState {
             self.applied_theme = Some(snap.cfg.theme.clone());
         }
 
-        // 1. Subtitel (selalu terlihat saat aktif).
-        self.draw_subtitles(ctx, snap);
+        let is_audio_only = !snap.info.has_video && snap.info.has_audio;
 
-        // 2. Kondisi kosong / Zona drop file.
+        // 1. Subtitel (hanya untuk pemutaran video).
+        if !is_audio_only {
+            self.draw_subtitles(ctx, snap);
+        }
+
+        // 2. Kondisi kosong / Zona drop file, atau stage audio khusus.
         if !snap.info.has_video && !snap.info.has_audio {
             self.draw_empty_state(ctx, snap, panel_bg, border, radius, accent, accent_fg, fg, muted_fg, &mut actions);
+        } else if is_audio_only {
+            self.draw_audio_stage(ctx, snap, panel_bg, border, radius, accent, fg, muted_fg);
         }
 
         // 3. Toast OSD sementara (kiri atas di bawah bilah judul).
@@ -418,21 +424,27 @@ impl UiState {
                             ui.separator();
                             let i = snap.info;
                             ui.label(format!("Container: {}", i.container));
-                            ui.label(format!(
-                                "Video: {} {}x{} @ {:.2} fps ({})",
-                                i.video_codec,
-                                i.width,
-                                i.height,
-                                i.fps,
-                                if snap.hw_decoded { "D3D11VA" } else { "SW" }
-                            ));
+                            if !is_audio_only {
+                                ui.label(format!(
+                                    "Video: {} {}x{} @ {:.2} fps ({})",
+                                    i.video_codec,
+                                    i.width,
+                                    i.height,
+                                    i.fps,
+                                    if snap.hw_decoded { "D3D11VA" } else { "SW" }
+                                ));
+                            }
                             ui.label(format!("Audio: {}", i.audio_codec));
-                            ui.label(format!(
-                                "Output: {} | Scaler: {}",
-                                if snap.hdr_output { "HDR10 (scRGB)" } else { "SDR" },
-                                snap.scaler
-                            ));
-                            ui.label(format!("Sub: {} ({:+} ms)", snap.subs.selected_name(), snap.subs.offset_ms));
+                            if is_audio_only {
+                                ui.label(format!("Duration: {}", fmt_time(i.duration.max(0.0))));
+                            } else {
+                                ui.label(format!(
+                                    "Output: {} | Scaler: {}",
+                                    if snap.hdr_output { "HDR10 (scRGB)" } else { "SDR" },
+                                    snap.scaler
+                                ));
+                                ui.label(format!("Sub: {} ({:+} ms)", snap.subs.selected_name(), snap.subs.offset_ms));
+                            }
                         });
                 });
         }
@@ -443,7 +455,7 @@ impl UiState {
         }
 
         // 5. Bilah judul borderless yang sembunyi otomatis.
-        self.draw_titlebar(ctx, snap, panel_bg, border, fg, muted_fg, &mut actions);
+        self.draw_titlebar(ctx, snap, is_audio_only, panel_bg, border, fg, muted_fg, &mut actions);
 
         // 6. Pil Lewati Intro mengambang (hanya saat pemutaran berada di dalam bab intro).
         if snap.info.has_video && is_in_intro_chapter(&snap.info.chapters, snap.pos) {
@@ -512,17 +524,33 @@ impl UiState {
                                 actions.push(UiAction::PlayPause);
                             }
 
-                            if icon_btn(ui, ic::STEP_BACK, false, accent, accent_fg, fg)
-                                .on_hover_text("Step back (,)")
-                                .clicked()
-                            {
-                                actions.push(UiAction::FrameBack);
-                            }
-                            if icon_btn(ui, ic::STEP_FORWARD, false, accent, accent_fg, fg)
-                                .on_hover_text("Step forward (.)")
-                                .clicked()
-                            {
-                                actions.push(UiAction::FrameStep);
+                            if is_audio_only {
+                                let step = snap.cfg.general.seek_small;
+                                if icon_btn(ui, ic::STEP_BACK, false, accent, accent_fg, fg)
+                                    .on_hover_text(format!("Seek back {:.0}s (Left)", step))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SeekRelative(-step));
+                                }
+                                if icon_btn(ui, ic::STEP_FORWARD, false, accent, accent_fg, fg)
+                                    .on_hover_text(format!("Seek forward {:.0}s (Right)", step))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SeekRelative(step));
+                                }
+                            } else {
+                                if icon_btn(ui, ic::STEP_BACK, false, accent, accent_fg, fg)
+                                    .on_hover_text("Step back (,)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::FrameBack);
+                                }
+                                if icon_btn(ui, ic::STEP_FORWARD, false, accent, accent_fg, fg)
+                                    .on_hover_text("Step forward (.)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::FrameStep);
+                                }
                             }
 
                             if b.volume {
@@ -568,7 +596,7 @@ impl UiState {
                             }
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if b.fullscreen {
+                                if !is_audio_only && b.fullscreen {
                                     let f_icon = if snap.fullscreen { ic::MINIMIZE } else { ic::MAXIMIZE };
                                     if icon_btn(ui, f_icon, snap.fullscreen, accent, accent_fg, fg)
                                         .on_hover_text("Fullscreen (F / Enter)")
@@ -591,21 +619,32 @@ impl UiState {
                                 {
                                     actions.push(UiAction::TogglePlaylist);
                                 }
-                                if b.ab_repeat || b.rotate || b.flip {
+                                let show_tools_btn = if is_audio_only {
+                                    b.ab_repeat
+                                } else {
+                                    b.ab_repeat || b.rotate || b.flip
+                                };
+                                if show_tools_btn {
                                     let tools_active = self.show_tools
                                         || !matches!(snap.ab, AbRepeat::Off)
                                         || snap.auto_replay
-                                        || snap.transform.rotation != 0
-                                        || snap.transform.flip_h
-                                        || snap.transform.flip_v;
+                                        || (!is_audio_only
+                                            && (snap.transform.rotation != 0
+                                                || snap.transform.flip_h
+                                                || snap.transform.flip_v));
+                                    let tools_tip = if is_audio_only {
+                                        "Tools: Auto Replay, A-B Repeat"
+                                    } else {
+                                        "Tools: Auto Replay, A-B Repeat, Rotate, Flip"
+                                    };
                                     if icon_btn(ui, ic::WRENCH, tools_active, accent, accent_fg, fg)
-                                        .on_hover_text("Tools: Auto Replay, A-B Repeat, Rotate, Flip")
+                                        .on_hover_text(tools_tip)
                                         .clicked()
                                     {
                                         self.show_tools = !self.show_tools;
                                     }
                                 }
-                                if b.subtitles {
+                                if !is_audio_only && b.subtitles {
                                     let sub_on = snap.subs.selected.is_some();
                                     if icon_btn(ui, ic::CAPTIONS, sub_on, accent, accent_fg, fg)
                                         .on_hover_text(format!("Subtitles: {} (V)", snap.subs.selected_name()))
@@ -658,55 +697,57 @@ impl UiState {
                             if tool_row_btn(ui, ic::REPEAT, &snap.ab.label(), "R", ab_on, accent, accent_fg, fg).clicked() {
                                 actions.push(UiAction::AbRepeat);
                             }
-                            if tool_row_btn(
-                                ui,
-                                ic::ROTATE_CW,
-                                &format!("Rotate ({}°)", snap.transform.rotation),
-                                "Ctrl+R",
-                                snap.transform.rotation != 0,
-                                accent,
-                                accent_fg,
-                                fg,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::RotateCw);
-                            }
-                            if tool_row_btn(
-                                ui,
-                                ic::FLIP_H,
-                                "Flip Horizontal",
-                                "H",
-                                snap.transform.flip_h,
-                                accent,
-                                accent_fg,
-                                fg,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::FlipH);
-                            }
-                            if tool_row_btn(
-                                ui,
-                                ic::FLIP_H,
-                                "Flip Vertical",
-                                "Ctrl+H",
-                                snap.transform.flip_v,
-                                accent,
-                                accent_fg,
-                                fg,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::FlipV);
+                            if !is_audio_only {
+                                if tool_row_btn(
+                                    ui,
+                                    ic::ROTATE_CW,
+                                    &format!("Rotate ({}°)", snap.transform.rotation),
+                                    "Ctrl+R",
+                                    snap.transform.rotation != 0,
+                                    accent,
+                                    accent_fg,
+                                    fg,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::RotateCw);
+                                }
+                                if tool_row_btn(
+                                    ui,
+                                    ic::FLIP_H,
+                                    "Flip Horizontal",
+                                    "H",
+                                    snap.transform.flip_h,
+                                    accent,
+                                    accent_fg,
+                                    fg,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::FlipH);
+                                }
+                                if tool_row_btn(
+                                    ui,
+                                    ic::FLIP_H,
+                                    "Flip Vertical",
+                                    "Ctrl+H",
+                                    snap.transform.flip_v,
+                                    accent,
+                                    accent_fg,
+                                    fg,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::FlipV);
+                                }
                             }
                         });
                 });
         }
 
-        // 9. Panel Pengaturan bertab.
+        // 9. Panel Pengaturan bertab (untuk audio hanya menampilkan kontrol Playback).
         if self.show_settings {
-            self.draw_settings(ctx, snap, panel_bg, border, radius, accent, accent_fg, fg, muted_fg, &mut actions);
+            self.draw_settings(ctx, snap, is_audio_only, panel_bg, border, radius, accent, accent_fg, fg, muted_fg, &mut actions);
         }
 
         // 10. Laci Daftar Putar & Bab.
@@ -771,6 +812,7 @@ impl UiState {
         &self,
         ctx: &egui::Context,
         snap: &UiSnapshot<'_>,
+        is_audio_only: bool,
         panel_bg: Color32,
         border: Stroke,
         fg: Color32,
@@ -791,10 +833,11 @@ impl UiState {
                             let drag_w = (ui.available_width() - 108.0).max(60.0);
                             let (drag_rect, drag_resp) =
                                 ui.allocate_exact_size(Vec2::new(drag_w, 22.0), Sense::click_and_drag());
+                            let title_icon = if is_audio_only { ic::VOLUME_ON } else { ic::FILM };
                             ui.painter().text(
                                 Pos2::new(drag_rect.left() + 4.0, drag_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                format!("{}   {}", ic::FILM, snap.title),
+                                format!("{title_icon}   {}", snap.title),
                                 FontId::proportional(13.0),
                                 muted_fg,
                             );
@@ -923,11 +966,62 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Menggambar tampilan tengah khusus pemutaran audio (nama trek, format, codec, durasi).
+    fn draw_audio_stage(
+        &self,
+        ctx: &egui::Context,
+        snap: &UiSnapshot<'_>,
+        panel_bg: Color32,
+        border: Stroke,
+        radius: CornerRadius,
+        accent: Color32,
+        fg: Color32,
+        muted_fg: Color32,
+    ) {
+        egui::Area::new("audio-stage".into())
+            .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -32.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(panel_bg)
+                    .stroke(border)
+                    .corner_radius(radius)
+                    .inner_margin(egui::Margin::symmetric(28, 24))
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(ic::VOLUME_ON).size(40.0).color(accent));
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(snap.title).size(17.0).strong().color(fg),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                            let i = snap.info;
+                            let state = if snap.paused { "Paused" } else { "Playing" };
+                            let meta = format!(
+                                "{} • {} • {} • {}",
+                                state,
+                                i.container,
+                                i.audio_codec,
+                                fmt_time(i.duration.max(0.0))
+                            );
+                            ui.label(RichText::new(meta).size(12.5).color(muted_fg));
+                        });
+                    });
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     /// Menggambar panel pengaturan bertab untuk pemutaran, video, warna, dan subtitel.
+    /// Saat memutar audio, hanya menampilkan pengaturan Playback tanpa tab Video/Color/Subtitles.
     fn draw_settings(
         &mut self,
         ctx: &egui::Context,
         snap: &UiSnapshot<'_>,
+        is_audio_only: bool,
         panel_bg: Color32,
         border: Stroke,
         radius: CornerRadius,
@@ -937,6 +1031,9 @@ impl UiState {
         muted_fg: Color32,
         actions: &mut Vec<UiAction>,
     ) {
+        if is_audio_only {
+            self.settings_tab = SettingsTab::Playback;
+        }
         egui::Area::new("settings-panel".into())
             .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -104.0))
             .show(ctx, |ui| {
@@ -948,7 +1045,12 @@ impl UiState {
                     .show(ui, |ui| {
                         ui.set_width(336.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{}  Settings", ic::SLIDERS)).strong().size(15.0));
+                            let heading = if is_audio_only {
+                                format!("{}  Audio Settings", ic::SLIDERS)
+                            } else {
+                                format!("{}  Settings", ic::SLIDERS)
+                            };
+                            ui.label(RichText::new(heading).strong().size(15.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let close = egui::Button::new(RichText::new(ic::CLOSE).size(13.0).color(muted_fg))
                                     .fill(Color32::TRANSPARENT)
@@ -960,35 +1062,37 @@ impl UiState {
                         });
                         ui.add_space(6.0);
 
-                        let tabs = [
-                            (SettingsTab::Playback, ic::GAUGE, "Playback"),
-                            (SettingsTab::Video, ic::SUN, "Video/HDR"),
-                            (SettingsTab::Color, ic::PALETTE, "Color"),
-                            (SettingsTab::Subtitles, ic::CAPTIONS, "Subtitles"),
-                        ];
-                        egui::Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(14, 14, 18, 220))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::same(3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let tab_w = (ui.available_width() - 12.0) / 4.0;
-                                    for (tab, icon, label) in tabs {
-                                        let sel = self.settings_tab == tab;
-                                        let btn = egui::Button::new(
-                                            RichText::new(format!("{icon} {label}"))
-                                                .size(11.5)
-                                                .color(if sel { accent_fg } else { muted_fg }),
-                                        )
-                                        .fill(if sel { accent } else { Color32::TRANSPARENT })
-                                        .corner_radius(CornerRadius::same(6));
-                                        if ui.add_sized([tab_w, 26.0], btn).clicked() {
-                                            self.settings_tab = tab;
+                        if !is_audio_only {
+                            let tabs = [
+                                (SettingsTab::Playback, ic::GAUGE, "Playback"),
+                                (SettingsTab::Video, ic::SUN, "Video/HDR"),
+                                (SettingsTab::Color, ic::PALETTE, "Color"),
+                                (SettingsTab::Subtitles, ic::CAPTIONS, "Subtitles"),
+                            ];
+                            egui::Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(14, 14, 18, 220))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(3))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let tab_w = (ui.available_width() - 12.0) / 4.0;
+                                        for (tab, icon, label) in tabs {
+                                            let sel = self.settings_tab == tab;
+                                            let btn = egui::Button::new(
+                                                RichText::new(format!("{icon} {label}"))
+                                                    .size(11.5)
+                                                    .color(if sel { accent_fg } else { muted_fg }),
+                                            )
+                                            .fill(if sel { accent } else { Color32::TRANSPARENT })
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui.add_sized([tab_w, 26.0], btn).clicked() {
+                                                self.settings_tab = tab;
+                                            }
                                         }
-                                    }
+                                    });
                                 });
-                            });
-                        ui.add_space(10.0);
+                            ui.add_space(10.0);
+                        }
 
                         match self.settings_tab {
                             SettingsTab::Playback => {
