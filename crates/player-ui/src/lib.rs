@@ -768,6 +768,13 @@ impl UiState {
                                     if ui.add(egui::Button::new(RichText::new(ic::CLOSE).size(13.0)).frame(false)).clicked() {
                                         self.show_playlist = false;
                                     }
+                                    if ui
+                                        .add(egui::Button::new(RichText::new(ic::FOLDER_OPEN).size(13.0)).frame(false))
+                                        .on_hover_text("Open / Add File (Ctrl+O)")
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenFile);
+                                    }
                                 });
                             });
                             ui.separator();
@@ -830,7 +837,7 @@ impl UiState {
                     .show(ui, |ui| {
                         ui.set_width((w - 24.0).max(200.0));
                         ui.horizontal(|ui| {
-                            let drag_w = (ui.available_width() - 108.0).max(60.0);
+                            let drag_w = (ui.available_width() - 140.0).max(60.0);
                             let (drag_rect, drag_resp) =
                                 ui.allocate_exact_size(Vec2::new(drag_w, 22.0), Sense::click_and_drag());
                             let title_icon = if is_audio_only { ic::VOLUME_ON } else { ic::FILM };
@@ -869,6 +876,12 @@ impl UiState {
                                     .corner_radius(CornerRadius::same(6));
                                 if ui.add_sized([28.0, 22.0], min_btn).on_hover_text("Minimize").clicked() {
                                     actions.push(UiAction::MinimizeWindow);
+                                }
+                                let open_btn = egui::Button::new(RichText::new(ic::FOLDER_OPEN).size(12.5).color(fg))
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(CornerRadius::same(6));
+                                if ui.add_sized([28.0, 22.0], open_btn).on_hover_text("Open File (Ctrl+O)").clicked() {
+                                    actions.push(UiAction::OpenFile);
                                 }
                             });
                         });
