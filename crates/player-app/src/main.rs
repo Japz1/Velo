@@ -517,6 +517,13 @@ impl PlayerApp {
                     self.ui.toast(format!("Rotate {}°", r.settings.transform.rotation));
                 }
             }
+            UiAction::ZoomDelta(d) => {
+                if let Some(r) = &mut self.renderer {
+                    let z = (r.settings.zoom + d).clamp(0.5, 4.0);
+                    r.settings.zoom = z;
+                    self.ui.toast(format!("Zoom {:.0}%", z * 100.0));
+                }
+            }
             UiAction::FlipH => {
                 if let Some(r) = &mut self.renderer {
                     r.settings.transform.flip_h = !r.settings.transform.flip_h;
@@ -1049,7 +1056,11 @@ impl ApplicationHandler for PlayerApp {
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                 };
                 if y.abs() > 0.01 {
-                    self.handle_action(UiAction::VolumeDelta(y * 0.05), event_loop);
+                    if self.modifiers.alt_key() {
+                        self.handle_action(UiAction::ZoomDelta(y * 0.15), event_loop);
+                    } else {
+                        self.handle_action(UiAction::VolumeDelta(y * 0.05), event_loop);
+                    }
                 }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } =>

@@ -84,6 +84,7 @@ pub struct PictureSettings {
     pub peak_nits: f32,
     pub sdr_white_nits: f32,
     pub transform: Transform,
+    pub zoom: f32,
 }
 
 impl Default for PictureSettings {
@@ -100,6 +101,7 @@ impl Default for PictureSettings {
             peak_nits: 1000.0,
             sdr_white_nits: 203.0,
             transform: Transform::default(),
+            zoom: 1.0,
         }
     }
 }
@@ -887,10 +889,17 @@ impl Renderer {
         }
         let w = w.round().max(1.0);
         let h = h.round().max(1.0);
+        let z = self.settings.zoom.clamp(0.5, 4.0);
+        // Untuk zoom < 1.0, kecilkan viewport agar tetap dalam batas swapchain tanpa artefak edge clamp.
+        if z < 1.0 {
+            let zw = (w * z).round().max(1.0);
+            let zh = (h * z).round().max(1.0);
+            return (((area_w - zw) / 2.0).floor(), ((area_h - zh) / 2.0).floor(), zw, zh);
+        }
         (((area_w - w) / 2.0).floor(), ((area_h - h) / 2.0).floor(), w, h)
     }
 
-    /// Menghitung matriks dan offset UV berdasarkan rotasi serta flip gambar.
+    /// Menghitung matriks dan offset UV berdasarkan rotasi, flip, dan zoom gambar.
     fn uv_transform(&self) -> ([f32; 4], [f32; 4]) {
         let t = self.settings.transform;
         let (fx, fy) = (if t.flip_h { -1.0 } else { 1.0 }, if t.flip_v { -1.0 } else { 1.0 });
@@ -901,7 +910,17 @@ impl Renderer {
             270 => ([0.0, -fy, fx, 0.0], [1.0 - oy, ox]),
             _ => ([fx, 0.0, 0.0, fy], [ox, oy]),
         };
-        (m, [o[0], o[1], 0.0, 0.0])
+        let z = self.settings.zoom.clamp(0.5, 4.0).max(1.0);
+        let inv = 1.0 / z;
+        let shift = 0.5 - 0.5 * inv;
+        let zm = [m[0] * inv, m[1] * inv, m[2] * inv, m[3] * inv];
+        let zo = [
+            o[0] + (m[0] + m[1]) * shift,
+            o[1] + (m[2] + m[3]) * shift,
+            0.0,
+            0.0,
+        ];
+        (zm, zo)
     }
 
     /// Merekam seluruh pass render video (YUV, color grade opsional, dan upscale/output) ke command encoder.
