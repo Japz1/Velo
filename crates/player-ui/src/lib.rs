@@ -76,6 +76,7 @@ pub enum UiAction {
     SelectSub(Option<usize>),
     RotateCw,
     RotateCcw,
+    ZoomDelta(f32),
     FlipH,
     FlipV,
     ToggleFullscreen,
@@ -622,26 +623,33 @@ impl UiState {
                                 let show_tools_btn = if is_audio_only {
                                     b.ab_repeat
                                 } else {
-                                    b.ab_repeat || b.rotate || b.flip
+                                    b.ab_repeat || b.flip
                                 };
                                 if show_tools_btn {
                                     let tools_active = self.show_tools
                                         || !matches!(snap.ab, AbRepeat::Off)
                                         || snap.auto_replay
                                         || (!is_audio_only
-                                            && (snap.transform.rotation != 0
-                                                || snap.transform.flip_h
-                                                || snap.transform.flip_v));
+                                            && (snap.transform.flip_h || snap.transform.flip_v));
                                     let tools_tip = if is_audio_only {
                                         "Tools: Auto Replay, A-B Repeat"
                                     } else {
-                                        "Tools: Auto Replay, A-B Repeat, Rotate, Flip"
+                                        "Tools: Auto Replay, A-B Repeat, Flip"
                                     };
                                     if icon_btn(ui, ic::WRENCH, tools_active, accent, accent_fg, fg)
                                         .on_hover_text(tools_tip)
                                         .clicked()
                                     {
                                         self.show_tools = !self.show_tools;
+                                    }
+                                }
+                                if !is_audio_only && b.rotate {
+                                    let rot_on = snap.transform.rotation != 0;
+                                    if icon_btn(ui, ic::ROTATE_CW, rot_on, accent, accent_fg, fg)
+                                        .on_hover_text(format!("Rotate ({}°) (Ctrl+R)", snap.transform.rotation))
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::RotateCw);
                                     }
                                 }
                                 if !is_audio_only && b.subtitles {
@@ -698,20 +706,6 @@ impl UiState {
                                 actions.push(UiAction::AbRepeat);
                             }
                             if !is_audio_only {
-                                if tool_row_btn(
-                                    ui,
-                                    ic::ROTATE_CW,
-                                    &format!("Rotate ({}°)", snap.transform.rotation),
-                                    "Ctrl+R",
-                                    snap.transform.rotation != 0,
-                                    accent,
-                                    accent_fg,
-                                    fg,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(UiAction::RotateCw);
-                                }
                                 if tool_row_btn(
                                     ui,
                                     ic::FLIP_H,

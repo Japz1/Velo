@@ -31,7 +31,7 @@ impl Default for General {
             osd_timeout_ms: 2500,
             resume_paused: false,
             always_on_top: false,
-            auto_replay: false,
+            auto_replay: true,
         }
     }
 }
